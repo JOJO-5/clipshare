@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import { Button, Modal, Tabs, notification } from 'antd'
+import { ApiOutlined, SettingOutlined, SwapOutlined } from '@ant-design/icons'
 import { ConfigPanel } from './components/ConfigPanel'
 import { formatLogTime, LogPanel } from './components/LogPanel'
 import type { LogEntry } from './components/LogPanel'
@@ -353,26 +354,38 @@ function App() {
         </p>
         {!config?.wechat_show_content && <p className="hint">当前仅显示通知预览，可在「设置」中更改。</p>}
       </Modal>
-      <header className="app-header">
-        <h1>ClipShare</h1>
-        <div className="header-status">
-          <StatusIndicator connection={connection} error={connectionError} />
-          {connectionError && <Button size="small" onClick={() => void refreshConnection()}>重试</Button>}
-        </div>
-      </header>
       <main className="app-content">
         <Tabs
           className="main-tabs"
+          renderTabBar={(props, TabBar) => (
+            <header className="app-header">
+              <div className="app-brand">
+                <span className="brand-mark" aria-hidden="true"><SwapOutlined /></span>
+                <h1>ClipShare</h1>
+              </div>
+              <TabBar {...props} />
+              <div className="header-status">
+                <StatusIndicator connection={connection} error={connectionError} />
+                {connectionError && <Button size="small" onClick={() => void refreshConnection()}>重试</Button>}
+              </div>
+            </header>
+          )}
           items={[
             {
-              key: 'config', label: '设备连接', children: config ? (
+              key: 'config', label: '设备连接', icon: <ApiOutlined aria-hidden="true" />, children: config ? (
                 <ConfigPanel config={config} connection={connection} lastTransfer={latestClipboardTransfer(logs)} onConnectionChange={refreshConnection} />
               ) : configPlaceholder,
             },
-            { key: 'log', label: '传输记录', children: <LogPanel logs={logs} onClear={clearLogs} /> },
+            { key: 'log', label: '传输记录', icon: <SwapOutlined aria-hidden="true" />, children: <LogPanel logs={logs} onClear={clearLogs} /> },
             {
               key: 'settings',
-              label: updates.status.state === 'available' ? '设置 · 有新版' : '设置',
+              label: (
+                <>
+                  设置
+                  {updates.status.state === 'available' && <span className="update-indicator">有新版</span>}
+                </>
+              ),
+              icon: <SettingOutlined aria-hidden="true" />,
               children: (
                 <>
                   <UpdatePanel updates={updates} />

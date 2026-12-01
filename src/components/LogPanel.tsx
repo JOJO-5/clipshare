@@ -1,5 +1,6 @@
 import { useState } from 'react'
-import { Button, Popconfirm } from 'antd'
+import { Button, Modal } from 'antd'
+import { ArrowDownOutlined, ArrowUpOutlined, ExclamationOutlined, InfoOutlined, SwapOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
 import { errorText } from '../connection'
 
@@ -22,6 +23,9 @@ export function formatLogTime(iso: string) {
 
 const kinds: Record<string, string> = { text: '文本', image: '图片', file: '文件', wechat: '微信消息' }
 const actions: Record<string, string> = { send: '已发送', recv: '已接收', error: '失败', info: '诊断' }
+const directionIcons: Record<string, typeof SwapOutlined> = {
+  send: ArrowUpOutlined, recv: ArrowDownOutlined, error: ExclamationOutlined, info: InfoOutlined,
+}
 
 function formatSize(bytes: number) {
   if (bytes < 1024) return bytes + ' B'
@@ -33,6 +37,7 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
   const [showDiagnostics, setShowDiagnostics] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [modal, modalContext] = Modal.useModal()
   const entries = (showDiagnostics ? [...logs] : logs.filter(entry => entry.type !== 'info')).reverse()
 
   const copyDiagnostics = async () => {
@@ -48,6 +53,15 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
   }
 
   const clear = async () => {
+    const confirmed = await modal.confirm({
+      title: '清空本次记录？',
+      content: '磁盘中的诊断日志会保留。',
+      okText: '清空',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      centered: true,
+    })
+    if (!confirmed) return
     setError('')
     setNotice('')
     try {
@@ -60,52 +74,56 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
 
   return (
     <section className="log-panel" aria-label="传输记录">
-      <div className="log-toolbar">
-        <Button
-          size="small"
-          aria-pressed={showDiagnostics}
-          onClick={() => setShowDiagnostics(value => !value)}
-        >
-          {showDiagnostics ? '隐藏诊断' : '显示诊断'}
-        </Button>
-        <Button size="small" disabled={!logs.length} onClick={() => void copyDiagnostics()}>
-          复制诊断信息
-        </Button>
+      {modalContext}
+      <div className="log-header">
+        <h2>传输记录</h2>
+        <div className="log-toolbar">
+          <Button
+            size="small"
+            aria-pressed={showDiagnostics}
+            onClick={() => setShowDiagnostics(value => !value)}
+          >
+            {showDiagnostics ? '隐藏诊断' : '显示诊断'}
+          </Button>
+          <Button size="small" disabled={!logs.length} onClick={() => void copyDiagnostics()}>
+            复制诊断信息
+          </Button>
+        </div>
       </div>
       {error && <p role="alert" className="action-error">{error}</p>}
       {notice && <p role="status" className="hint">{notice}</p>}
       {entries.length ? (
         <ul className="log-list">
-          {entries.map((entry, index) => (
-            <li className="log-entry" key={entry.time + entry.type + ':' + (entries.length - index)}>
-              <div className="log-entry-heading">
-                <span className="log-kind" data-kind={entry.type}>
-                  {actions[entry.type] ?? '记录'}{kinds[entry.dataType] ? ' · ' + kinds[entry.dataType] : ''}
-                </span>
-                <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
-              </div>
-              <p>{entry.content}</p>
-              {entry.size > 0 && <span className="log-size">{formatSize(entry.size)}</span>}
-            </li>
-          ))}
+          {entries.map((entry, index) => {
+            const Direction = directionIcons[entry.type] ?? SwapOutlined
+            return (
+              <li className="log-entry" key={entry.time + entry.type + ':' + (entries.length - index)}>
+                <span className="log-icon" data-kind={entry.type} aria-hidden="true"><Direction /></span>
+                <div className="log-entry-body">
+                  <div className="log-entry-heading">
+                    <span className="log-kind" data-kind={entry.type}>
+                      {actions[entry.type] ?? '记录'}{kinds[entry.dataType] ? ' · ' + kinds[entry.dataType] : ''}
+                    </span>
+                    <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
+                  </div>
+                  <div className="log-payload">
+                    <p>{entry.content}</p>
+                    {entry.size > 0 && <span className="log-size">{formatSize(entry.size)}</span>}
+                  </div>
+                </div>
+              </li>
+            )
+          })}
         </ul>
       ) : (
         <div className="log-empty">
+          <span className="log-icon" aria-hidden="true"><SwapOutlined /></span>
           <p>{showDiagnostics ? '暂无记录' : '暂无传输记录'}</p>
           <p className="hint">连接后，复制文本、图片或文件即可同步。</p>
         </div>
       )}
       <div className="log-footer">
-        <Popconfirm
-          title="清空本次记录？"
-          description="此操作会清空当前列表，磁盘诊断日志仍保留。"
-          okText="清空"
-          cancelText="取消"
-          onConfirm={clear}
-          disabled={!logs.length}
-        >
-          <Button size="small" disabled={!logs.length}>清空本次记录</Button>
-        </Popconfirm>
+        <Button size="small" disabled={!logs.length} onClick={() => void clear()}>清空本次记录</Button>
       </div>
     </section>
   )

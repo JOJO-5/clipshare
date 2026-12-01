@@ -1,7 +1,9 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Input, InputNumber, Modal, Radio, Select, type InputRef } from 'antd'
+import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
 import { DEFAULT_PORT, errorText, parseAddress, type Config, type ConnectionSnapshot } from '../connection'
+import transferArt from '../assets/lan-transfer.webp'
 
 interface Props {
   config: Config
@@ -118,89 +120,104 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
   return (
     <section className="connection-panel">
       {modalContext}
-      <fieldset className="role-field">
-        <legend>连接方式</legend>
-        <Radio.Group
-          aria-label="连接方式"
-          className="role-switch"
-          value={role}
-          disabled={busy}
-          onChange={event => { setRole(event.target.value); setError('') }}
-        >
-          <Radio.Button value="server">等待另一台连接</Radio.Button>
-          <Radio.Button value="client">连接另一台</Radio.Button>
-        </Radio.Group>
-      </fieldset>
-
-      {role === 'server' ? (
-        <div className="address-card">
-          <div className="address-heading">本机连接地址</div>
-          <div className="address-row">
-            {addresses && addresses.length > 1 ? (
-              <Select
-                aria-label="本机连接地址"
-                className="address-select"
-                value={ip}
-                onChange={setSelectedIp}
-                options={addresses.map(value => ({ value, label: addressPort ? value + ':' + addressPort : value }))}
-                getPopupContainer={node => node.parentElement!}
-              />
-            ) : (
-              <span className={localAddress ? 'address-value' : 'muted'}>
-                {localAddress || (addresses === null ? '正在读取地址…' : '暂无可用地址')}
-              </span>
-            )}
-            {localAddress ? (
-              <Button onClick={() => void copyAddress()} aria-live="polite">
-                {copiedAddress === localAddress ? '已复制' : '复制地址'}
-              </Button>
-            ) : addresses !== null && (
-              <Button onClick={() => void loadAddresses()}>刷新地址</Button>
-            )}
-          </div>
-          <p className="hint">
-            {endpoint?.role === 'server'
-              ? '在另一台设备上选择「连接另一台」，然后粘贴此地址。'
-              : '开始等待后，在另一台设备上粘贴此地址。'}
-          </p>
-          <details className="port-details">
-            <summary>监听端口</summary>
-            <label htmlFor="listen-port">监听端口</label>
-            <InputNumber
-              id="listen-port"
-              name="port"
-              min={1}
-              max={65535}
-              step={1}
-              precision={0}
-              value={port}
-              disabled={busy}
-              onChange={value => { setPort(value); setError('') }}
-            />
-          </details>
+      <div className="connection-hero">
+        <img src={transferArt} className="transfer-art" alt="" />
+        <div className="hero-copy">
+          <h2>设备连接</h2>
+          <p>在同一局域网内同步文本、图片和文件。</p>
         </div>
-      ) : (
-        <div className="address-card">
-          <label className="address-heading" htmlFor="target-address">另一台设备的地址</label>
-          <Input
-            ref={addressInput}
-            id="target-address"
-            name="address"
-            value={address}
-            placeholder="例如 192.168.1.20:9527"
-            autoComplete="off"
-            spellCheck={false}
+      </div>
+      <div className="connection-setup">
+        <fieldset className="role-field">
+          <legend>连接方式</legend>
+          <Radio.Group
+            aria-label="连接方式"
+            className="role-switch"
+            value={role}
             disabled={busy}
-            aria-describedby="address-hint"
-            onChange={event => { setAddress(event.target.value); setError('') }}
-            onPressEnter={() => { if (!busy && !sameEndpoint && connection) void connect() }}
-          />
-          <p id="address-hint" className="hint">粘贴对方的连接地址。只输入 IP 时使用端口 {DEFAULT_PORT}。</p>
-        </div>
-      )}
+            onChange={event => { setRole(event.target.value); setError('') }}
+          >
+            <Radio.Button value="server"><DesktopOutlined aria-hidden="true" /> 等待另一台连接</Radio.Button>
+            <Radio.Button value="client"><LoginOutlined aria-hidden="true" /> 连接另一台</Radio.Button>
+          </Radio.Group>
+        </fieldset>
+
+        {role === 'server' ? (
+          <div className="address-card">
+            <div className="address-heading">本机连接地址</div>
+            <div className="address-row">
+              {addresses && addresses.length > 1 ? (
+                <Select
+                  aria-label="本机连接地址"
+                  className="address-select"
+                  value={ip}
+                  onChange={setSelectedIp}
+                  options={addresses.map(value => ({ value, label: addressPort ? value + ':' + addressPort : value }))}
+                  getPopupContainer={node => node.parentElement!}
+                />
+              ) : (
+                <span className={localAddress ? 'address-value' : 'muted'}>
+                  {localAddress || (addresses === null ? '正在读取地址…' : '暂无可用地址')}
+                </span>
+              )}
+              {localAddress ? (
+                <Button
+                  onClick={() => void copyAddress()}
+                  icon={copiedAddress === localAddress ? <CheckOutlined /> : <CopyOutlined />}
+                  aria-live="polite"
+                >
+                  {copiedAddress === localAddress ? '已复制' : '复制地址'}
+                </Button>
+              ) : addresses !== null && (
+                <Button onClick={() => void loadAddresses()}>刷新地址</Button>
+              )}
+            </div>
+            <p className="hint">
+              {endpoint?.role === 'server'
+                ? '在另一台设备上选择「连接另一台」，然后粘贴此地址。'
+                : '开始等待后，在另一台设备上粘贴此地址。'}
+            </p>
+            <details className="port-details">
+              <summary>监听端口</summary>
+              <label htmlFor="listen-port">监听端口</label>
+              <InputNumber
+                id="listen-port"
+                name="port"
+                min={1}
+                max={65535}
+                step={1}
+                precision={0}
+                value={port}
+                disabled={busy}
+                onChange={value => { setPort(value); setError('') }}
+              />
+            </details>
+          </div>
+        ) : (
+          <div className="address-card">
+            <label className="address-heading" htmlFor="target-address">另一台设备的地址</label>
+            <Input
+              ref={addressInput}
+              id="target-address"
+              name="address"
+              value={address}
+              placeholder="例如 192.168.1.20:9527"
+              autoComplete="off"
+              spellCheck={false}
+              disabled={busy}
+              status={error && !parsedAddress ? 'error' : undefined}
+              aria-invalid={Boolean(error && !parsedAddress)}
+              aria-describedby={error ? 'address-hint connection-error' : 'address-hint'}
+              onChange={event => { setAddress(event.target.value); setError('') }}
+              onPressEnter={() => { if (!busy && !sameEndpoint && connection) void connect() }}
+            />
+            <p id="address-hint" className="hint">粘贴对方的连接地址。只输入 IP 时使用端口 {DEFAULT_PORT}。</p>
+          </div>
+        )}
+      </div>
 
       {(error || runtimeError) && (
-        <p role="alert" className="action-error">{error || '监听端口暂时无法使用。请检查端口后重试。'}</p>
+        <p id="connection-error" role="alert" className="action-error">{error || '监听端口暂时无法使用。请检查端口后重试。'}</p>
       )}
 
       <div className="connection-actions">
@@ -214,7 +231,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
         <div className="connection-buttons">
           {active && <Button onClick={() => void stop()} disabled={busy}>{stopLabel}</Button>}
           {!sameEndpoint && (
-            <Button type="primary" disabled={!connection} loading={busy} onClick={() => void connect()}>
+            <Button type="primary" icon={<ArrowRightOutlined />} iconPosition="end" disabled={!connection} loading={busy} onClick={() => void connect()}>
               {connectLabel}
             </Button>
           )}

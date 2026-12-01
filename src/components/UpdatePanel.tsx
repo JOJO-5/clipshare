@@ -1,5 +1,6 @@
 import { useState } from 'react'
 import { Button, Modal, Progress } from 'antd'
+import { CloudDownloadOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
 import { errorText } from '../connection'
 import type { useUpdates } from '../updates'
@@ -32,6 +33,7 @@ export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates
     <section className="update-panel" aria-labelledby="updates-heading">
       {context}
       <div className="update-heading">
+        <span className="update-icon" aria-hidden="true"><CloudDownloadOutlined /></span>
         <h2 id="updates-heading">软件更新</h2>
         {info && <span className="muted">当前版本 {info.version}</span>}
       </div>

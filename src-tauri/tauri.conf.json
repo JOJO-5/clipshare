@@ -14,8 +14,8 @@
     "windows": [
       {
         "title": "ClipShare",
-        "width": 600,
-        "height": 500,
+        "width": 820,
+        "height": 584,
         "minWidth": 480,
         "minHeight": 400,
         "resizable": true,
