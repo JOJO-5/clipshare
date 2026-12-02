@@ -30,7 +30,15 @@ pub struct AppConfig {
     #[serde(default)]
     pub autostart: bool,
     #[serde(default)]
-    pub send_targets: Vec<SendTarget>,
+    pub(crate) send_targets: Vec<SavedTarget>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct SavedTarget {
+    #[serde(flatten)]
+    pub target: SendTarget,
+    #[serde(default)]
+    pub name: String,
 }
 
 pub const MAX_SEND_TARGETS: usize = 8;
@@ -212,6 +220,19 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_saved_send_addresses_load_and_keep_optional_device_names() {
+        let mut config: AppConfig = serde_json::from_str(
+            r#"{"send_targets":[{"ip":"192.168.1.20","port":9527}]}"#,
+        ).unwrap();
+        assert_eq!(config.send_targets[0].target.ip, "192.168.1.20");
+        assert!(config.send_targets[0].name.is_empty());
+        config.send_targets[0].name = "Office PC".into();
+        let saved = serde_json::to_value(config).unwrap();
+        assert_eq!(saved["send_targets"][0]["name"], "Office PC");
+        assert_eq!(saved["send_targets"][0]["port"], 9527);
+    }
 
     #[test]
     fn legacy_config_gets_wechat_defaults() {

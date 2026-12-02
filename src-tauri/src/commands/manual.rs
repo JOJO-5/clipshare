@@ -7,7 +7,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 
 use crate::clipboard::read_current_clipboard;
-use crate::config::{SendTarget, MAX_SEND_TARGETS};
+use crate::config::{SavedTarget, SendTarget, MAX_SEND_TARGETS};
 use crate::network::{
     manual::{send_frames, Delivery, DeliveryState, SendFrame},
     MAX_MESSAGE_SIZE,
@@ -36,9 +36,9 @@ struct ManualBatch {
     retry_from: HashMap<SendTarget, usize>,
 }
 
-struct PreparedClipboard {
-    label: String,
-    frames: Vec<SendFrame>,
+pub(super) struct PreparedClipboard {
+    pub(super) label: String,
+    pub(super) frames: Vec<SendFrame>,
 }
 
 #[derive(Serialize)]
@@ -64,18 +64,31 @@ fn normalize_targets(targets: Vec<SendTarget>) -> Result<Vec<SendTarget>, String
 
 #[command]
 pub(crate) fn save_send_targets(
-    targets: Vec<SendTarget>,
+    targets: Vec<SavedTarget>,
     state: State<AppState>,
-) -> Result<Vec<SendTarget>, String> {
+    app: tauri::AppHandle,
+) -> Result<Vec<SavedTarget>, String> {
     let _operation = state.manual_send.try_operation()?;
     let mut config = AppConfig::load();
-    config.send_targets = normalize_targets(targets)?;
+    let addresses = normalize_targets(targets.iter().map(|saved| saved.target.clone()).collect())?;
+    config.send_targets = addresses
+        .into_iter()
+        .zip(targets)
+        .map(|(target, saved)| SavedTarget {
+            target,
+            name: saved.name.trim().chars().take(32).collect(),
+        })
+        .collect();
     config.save()?;
+    state.push.retain_saved(&config.send_targets, &app);
     let mut last = state.manual_send.last.lock().unwrap();
     if let Some(batch) = last.as_mut() {
-        batch
-            .retry_from
-            .retain(|target, _| config.send_targets.contains(target));
+        batch.retry_from.retain(|target, _| {
+            config
+                .send_targets
+                .iter()
+                .any(|saved| &saved.target == target)
+        });
         if batch.retry_from.is_empty() {
             *last = None;
         }
@@ -89,15 +102,30 @@ pub(crate) fn enter_manual_sender(state: State<AppState>) -> Result<(), String> 
     let mut config = AppConfig::load();
     config.role = "sender".into();
     config.save()?;
-    state.network.lock().unwrap().enter_manual_sender();
+    let network = state.network.lock().unwrap();
+    if !network.manual_sender_ready() {
+        network.enter_manual_sender();
+    }
     Ok(())
 }
 
-fn require_manual_sender(state: &AppState) -> Result<(), String> {
+pub(super) fn require_manual_sender(state: &AppState) -> Result<(), String> {
     if !state.network.lock().unwrap().manual_sender_ready() {
         return Err("请先切换到多设备发送。".into());
     }
     Ok(())
+}
+
+pub(super) fn selected_targets(targets: Vec<SendTarget>) -> Result<Vec<SendTarget>, String> {
+    let targets = normalize_targets(targets)?;
+    let saved = AppConfig::load().send_targets;
+    if targets
+        .iter()
+        .any(|target| !saved.iter().any(|entry| &entry.target == target))
+    {
+        return Err("请勾选已保存的接收设备。".into());
+    }
+    Ok(targets)
 }
 
 #[command]
@@ -109,9 +137,11 @@ pub(crate) async fn send_clipboard_to_devices(
 ) -> Result<SendReport, String> {
     let _operation = state.manual_send.try_operation()?;
     require_manual_sender(state.inner())?;
-    let targets = normalize_targets(targets)?;
-    let saved = AppConfig::load().send_targets;
-    if targets.is_empty() || targets.iter().any(|target| !saved.contains(target)) {
+    if state.push.active() {
+        return Err("请先暂停自动推送。".into());
+    }
+    let targets = selected_targets(targets)?;
+    if targets.is_empty() {
         return Err("请勾选已保存的接收设备。".into());
     }
 
@@ -138,7 +168,7 @@ pub(crate) async fn send_clipboard_to_devices(
 
     let batch_id = state.manual_send.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     for delivery in &deliveries {
-        record_delivery(&app, state.inner(), &payload, delivery);
+        record_delivery(&app, &state.logs, &payload.label, &payload.frames, delivery);
     }
     let label = payload.label.clone();
     let retry_from: HashMap<_, _> = deliveries
@@ -169,7 +199,14 @@ pub(crate) async fn retry_send_to_device(
     let _operation = state.manual_send.try_operation()?;
     require_manual_sender(state.inner())?;
     let target = target.normalized()?;
-    if !AppConfig::load().send_targets.contains(&target) {
+    if state.push.active() {
+        return Err("请先暂停自动推送。".into());
+    }
+    if !AppConfig::load()
+        .send_targets
+        .iter()
+        .any(|saved| saved.target == target)
+    {
         return Err("该接收地址已移除。".into());
     }
     let (payload, start) = {
@@ -190,7 +227,13 @@ pub(crate) async fn retry_send_to_device(
     })
     .await
     .map_err(|_| "重试任务意外中断。")?;
-    record_delivery(&app, state.inner(), &payload, &delivery);
+    record_delivery(
+        &app,
+        &state.logs,
+        &payload.label,
+        &payload.frames,
+        &delivery,
+    );
 
     let mut last = state.manual_send.last.lock().unwrap();
     if let Some(batch) = last.as_mut() {
@@ -219,36 +262,33 @@ fn deliver(
     delivery
 }
 
-fn record_delivery(
+pub(super) fn record_delivery(
     app: &tauri::AppHandle,
-    state: &AppState,
-    payload: &PreparedClipboard,
+    logs: &Mutex<Vec<LogEntry>>,
+    label: &str,
+    frames: &[SendFrame],
     delivery: &Delivery,
 ) {
     let mut entry = if delivery.state == DeliveryState::Sent {
-        let data_type = match payload.frames[0].kind {
+        let data_type = match frames[0].kind {
             TYPE_TEXT => "text",
             TYPE_IMAGE => "image",
             _ => "file",
         };
-        let size: u64 = payload
-            .frames
-            .iter()
-            .map(|frame| frame.data.len() as u64)
-            .sum();
-        LogEntry::send(data_type, &payload.label, size)
+        let size: u64 = frames.iter().map(|frame| frame.data.len() as u64).sum();
+        LogEntry::send(data_type, label, size)
     } else {
         LogEntry::error(delivery.detail.as_deref().unwrap_or("发送失败。"))
     };
     entry.destination = Some(delivery.target.to_string());
     entry.write_to_file().ok();
-    state.logs.lock().unwrap().push(entry.clone());
+    logs.lock().unwrap().push(entry.clone());
     let _ = app.emit("clipboard-changed", &entry);
 }
 
 const BATCH_LIMIT_ERROR: &str = "同一批剪贴板内容最多 100 MB，请分批发送。";
 
-fn prepare_clipboard(content: ClipboardContent) -> Result<PreparedClipboard, String> {
+pub(super) fn prepare_clipboard(content: ClipboardContent) -> Result<PreparedClipboard, String> {
     let (label, frames) = match content {
         ClipboardContent::Text(text) => {
             if text.len() > MAX_MESSAGE_SIZE {

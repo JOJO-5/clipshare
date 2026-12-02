@@ -1,6 +1,6 @@
 export const DEFAULT_PORT = 9527
 export type ConnectionRole = 'server' | 'client' | 'receiver' | 'sender'
-export type SendTarget = { ip: string; port: number }
+export type SendTarget = { ip: string; port: number; name?: string }
 
 export interface Config {
   role: string

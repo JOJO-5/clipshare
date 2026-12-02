@@ -15,7 +15,7 @@ pub enum ClipboardContent {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct ClipboardFingerprint {
+pub(crate) struct ClipboardFingerprint {
     kind: u8,
     digest: u64,
 }
@@ -49,7 +49,7 @@ impl ClipboardSuppression {
         }
     }
 
-    fn consume_if_suppressed(&self, content: &ClipboardContent) -> bool {
+    pub(crate) fn consume_if_suppressed(&self, content: &ClipboardContent) -> bool {
         let fingerprint = content.fingerprint();
         let now = Instant::now();
         let Ok(mut recent) = self.recent.lock() else {
@@ -157,14 +157,28 @@ impl ClipboardContent {
     }
 }
 
+#[cfg(windows)]
+pub(crate) type ClipboardStamp = u32;
+#[cfg(not(windows))]
+pub(crate) type ClipboardStamp = Option<ClipboardFingerprint>;
+
+#[cfg(windows)]
+pub(crate) fn clipboard_stamp() -> ClipboardStamp {
+    use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+    unsafe { GetClipboardSequenceNumber() }
+}
+
+#[cfg(not(windows))]
+pub(crate) fn clipboard_stamp() -> ClipboardStamp {
+    read_clipboard_formats().ok().map(|content| content.fingerprint())
+}
+
 pub fn read_current_clipboard() -> Result<ClipboardContent, String> {
     #[cfg(windows)]
     {
-        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
-
-        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let sequence = clipboard_stamp();
         let result = read_clipboard_formats();
-        if unsafe { GetClipboardSequenceNumber() } != sequence {
+        if clipboard_stamp() != sequence {
             return Err("读取时剪贴板发生变化，请重新发送。".into());
         }
         result
@@ -257,7 +271,13 @@ impl ClipboardListener {
         Self
     }
 
-    pub fn start<F, D>(&self, suppression: ClipboardSuppression, on_change: F, on_diagnostic: D)
+    pub fn start<F, D>(
+        &self,
+        suppression: ClipboardSuppression,
+        should_observe: impl Fn() -> bool + Send + 'static,
+        on_change: F,
+        on_diagnostic: D,
+    )
     where
         F: Fn(ClipboardContent) -> Result<bool, String> + Send + 'static,
         D: Fn(String) + Send + 'static,
@@ -287,6 +307,10 @@ impl ClipboardListener {
                 if should_emit_health_log(last_health_log.elapsed()) {
                     on_diagnostic("clipboard-monitor alive".to_string());
                     last_health_log = Instant::now();
+                }
+
+                if !should_observe() {
+                    continue;
                 }
 
                 if let Ok(text) = get_clipboard::<String, _>(Unicode) {
@@ -419,7 +443,13 @@ impl ClipboardListener {
     pub fn new() -> Self {
         Self
     }
-    pub fn start<F, D>(&self, _suppression: ClipboardSuppression, _on_change: F, _on_diagnostic: D)
+    pub fn start<F, D>(
+        &self,
+        _suppression: ClipboardSuppression,
+        _should_observe: impl Fn() -> bool + Send + 'static,
+        _on_change: F,
+        _on_diagnostic: D,
+    )
     where
         F: Fn(ClipboardContent) -> Result<bool, String> + Send + 'static,
         D: Fn(String) + Send + 'static,

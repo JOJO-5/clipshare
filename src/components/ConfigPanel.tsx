@@ -3,12 +3,16 @@ import { Button, Input, InputNumber, Modal, Radio, Select, type InputRef } from 
 import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined, SendOutlined, TeamOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
 import { DEFAULT_PORT, errorText, parseAddress, type Config, type ConnectionRole, type ConnectionSnapshot } from '../connection'
-import transferArt from '../assets/lan-transfer.webp'
+import { ConnectionHero } from './ConnectionHero'
+import type { ConnectionPresentation } from './StatusIndicator'
+import type { PushController } from '../push'
 import { ManualSendPanel } from './ManualSendPanel'
 
 interface Props {
   config: Config
   connection: ConnectionSnapshot | null
+  connectionStatus: ConnectionPresentation
+  push: PushController
   lastTransfer: string | undefined
   onConnectionChange: () => Promise<void>
 }
@@ -21,7 +25,7 @@ function connectionError(error: unknown) {
   return '操作失败。' + detail
 }
 
-export function ConfigPanel({ config, connection, lastTransfer, onConnectionChange }: Props) {
+export function ConfigPanel({ config, connection, connectionStatus, push, lastTransfer, onConnectionChange }: Props) {
   const [role, setRole] = useState<ConnectionRole>(
     config.role === 'client' || config.role === 'receiver' || config.role === 'sender' ? config.role : 'server',
   )
@@ -41,9 +45,9 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
     void loadAddresses()
   }, [])
 
-  const active = connection !== null && connection.status !== 'disconnected'
+  const active = push.state.active || (connection !== null && connection.status !== 'disconnected')
   const manualReady = connection?.endpoint?.role === 'sender'
-  const endpoint = active ? connection.endpoint : null
+  const endpoint = active ? connection?.endpoint : null
   const parsedAddress = parseAddress(address)
   const target = parsedAddress ? parsedAddress.ip + ':' + parsedAddress.port : null
   const listener = endpoint?.role === 'server' || endpoint?.role === 'receiver' ? endpoint : null
@@ -93,10 +97,10 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
 
     setBusy(true)
     try {
-      if (connection?.status === 'connected') {
+      if (connection?.status === 'connected' || push.state.active) {
         const confirmed = await modal.confirm({
           title: '切换连接',
-          content: role === 'sender' ? '切换后会断开当前连接。你可以在多设备发送里选择接收设备。' : '当前同步将中断，随后使用新的连接设置。',
+          content: push.state.active ? '切换后会暂停推送，并断开接收设备。' : role === 'sender' ? '切换后会断开当前连接。你可以在多设备发送里选择接收设备。' : '当前同步将中断，随后使用新的连接设置。',
           okText: '切换连接',
           cancelText: '取消',
         })
@@ -128,13 +132,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
   return (
     <section className="connection-panel" data-role={role}>
       {modalContext}
-      <div className="connection-hero">
-        <img src={transferArt} className="transfer-art" alt="" />
-        <div className="hero-copy">
-          <h2>设备连接</h2>
-          <p>在同一局域网内同步文本、图片和文件。</p>
-        </div>
-      </div>
+      <ConnectionHero status={connectionStatus} lastTransfer={lastTransfer} />
       <div className="connection-setup">
         <fieldset className="role-field">
           <legend>连接方式</legend>
@@ -155,6 +153,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
         <div hidden={role !== 'sender'}>
           <ManualSendPanel
             initialTargets={config.send_targets ?? []}
+            push={push}
             ready={manualReady}
             connectionAvailable={connection !== null}
             busy={busy}
@@ -253,7 +252,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
           </span>
         </div>
         <div className="connection-buttons">
-          {active && <Button onClick={() => void stop()} disabled={busy}>{stopLabel}</Button>}
+          {active && !push.state.active && <Button onClick={() => void stop()} disabled={busy}>{stopLabel}</Button>}
           {!sameEndpoint && (
             <Button type="primary" icon={<ArrowRightOutlined aria-hidden="true" />} iconPosition="end" disabled={!connection} loading={busy} onClick={() => void connect()}>
               {connectLabel}

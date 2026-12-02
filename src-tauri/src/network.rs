@@ -12,6 +12,7 @@ use serde::Serialize;
 
 mod receiver;
 pub(crate) mod manual;
+pub(crate) mod push;
 use receiver::{ReceiveBudget, ReceiverGroup};
 
 pub(crate) const MAX_MESSAGE_SIZE: usize = 100 * 1024 * 1024;

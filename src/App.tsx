@@ -8,10 +8,11 @@ import { ConfigPanel } from './components/ConfigPanel'
 import { formatLogTime, LogPanel } from './components/LogPanel'
 import type { LogEntry } from './components/LogPanel'
 import { SettingsPanel } from './components/SettingsPanel'
-import { StatusIndicator } from './components/StatusIndicator'
+import { connectionPresentation, StatusIndicator } from './components/StatusIndicator'
 import { UpdatePanel } from './components/UpdatePanel'
 import { errorText, type Config, type ConnectionSnapshot } from './connection'
 import { useUpdates } from './updates'
+import { usePush } from './push'
 
 interface WeChatMessage {
   id: string
@@ -89,6 +90,8 @@ function App() {
   const [configError, setConfigError] = useState('')
   const [connection, setConnection] = useState<ConnectionSnapshot | null>(null)
   const [connectionError, setConnectionError] = useState(false)
+  const push = usePush()
+  const connectionStatus = connectionPresentation(connection, connectionError, push.state)
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [selectedWeChat, setSelectedWeChat] = useState<WeChatMessage | null>(null)
   const [notificationApi, notificationContextHolder] = notification.useNotification()
@@ -372,7 +375,7 @@ function App() {
               </div>
               <TabBar {...props} />
               <div className="header-status">
-                <StatusIndicator connection={connection} error={connectionError} />
+                <StatusIndicator status={connectionStatus} />
                 {connectionError && <Button size="small" onClick={() => void refreshConnection()}>重试</Button>}
               </div>
             </header>
@@ -383,6 +386,8 @@ function App() {
                 <ConfigPanel
                   config={config}
                   connection={connection}
+                  connectionStatus={connectionStatus}
+                  push={push}
                   lastTransfer={latestClipboardTransfer(logs, connection?.endpoint?.role === 'receiver')}
                   onConnectionChange={refreshConnection}
                 />

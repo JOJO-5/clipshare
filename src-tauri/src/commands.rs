@@ -15,6 +15,7 @@ use tauri::{command, Emitter, Manager, State};
 mod received;
 use received::{IncomingClipboard, ReceiveHistory};
 pub(crate) mod manual;
+pub(crate) mod push;
 
 fn load_pending_wechat_messages() -> Vec<WeChatMessage> {
     let paths = [
@@ -111,6 +112,7 @@ pub struct AppState {
     pub clipboard_suppression: Arc<ClipboardSuppression>,
     receive_history: Arc<Mutex<ReceiveHistory>>,
     manual_send: manual::ManualSendState,
+    push: push::PushState,
     pub minimize_to_tray: AtomicBool,
     pub wechat_monitor: Mutex<Option<WeChatMonitor>>,
     pub wechat_tracker: Arc<Mutex<MessageTracker>>,
@@ -125,6 +127,7 @@ impl Default for AppState {
             clipboard_suppression: Arc::new(ClipboardSuppression::new()),
             receive_history: Arc::new(Mutex::new(ReceiveHistory::default())),
             manual_send: manual::ManualSendState::default(),
+            push: push::PushState::default(),
             minimize_to_tray: AtomicBool::new(AppConfig::load().minimize_to_tray),
             wechat_monitor: Mutex::new(None),
             wechat_tracker: Arc::new(Mutex::new(MessageTracker::with_pending(
@@ -236,6 +239,7 @@ pub fn start_server(
     let mut config = AppConfig::load();
     config.remember_server_connection(port)?;
     config.save()?;
+    state.push.pause(window.app_handle());
     state.network.lock().unwrap().set_config(config);
     start_listening_with_state(port, false, window.app_handle().clone(), state.inner())
 }
@@ -246,6 +250,7 @@ pub fn start_receiver(port: u16, window: tauri::Window, state: State<AppState>) 
     let mut config = AppConfig::load();
     config.remember_receiver_connection(port)?;
     config.save()?;
+    state.push.pause(window.app_handle());
     state.network.lock().unwrap().set_config(config);
     start_listening_with_state(port, true, window.app_handle().clone(), state.inner())
 }
@@ -283,6 +288,7 @@ pub fn connect_to_server(
     let mut config = AppConfig::load();
     config.remember_client_connection(&ip, port)?;
     config.save()?;
+    state.push.pause(window.app_handle());
     state.network.lock().unwrap().set_config(config);
     connect_to_server_with_state(&ip, port, window.app_handle().clone(), state.inner())
 }
@@ -352,8 +358,9 @@ fn install_network_status_logger(
 }
 
 #[command]
-pub fn disconnect(state: State<AppState>) -> Result<(), String> {
+pub fn disconnect(state: State<AppState>, app: tauri::AppHandle) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
+    state.push.pause(&app);
     state.network.lock().unwrap().disconnect();
     Ok(())
 }
@@ -570,11 +577,13 @@ pub fn start_clipboard_monitor(
     let diagnostic_logs = Arc::clone(&state.logs);
     let network: Arc<Mutex<NetworkManager>> = Arc::clone(&state.network);
     let clipboard_suppression = Arc::clone(&state.clipboard_suppression);
+    let observation_network = Arc::clone(&state.network);
     let window_clone = window.clone();
     let diagnostic_window = window.clone();
 
     listener.start(
         (*clipboard_suppression).clone(),
+        move || !observation_network.lock().unwrap().manual_sender_ready(),
         move |content| {
             let data_type = content.data_type();
             let summary = content.summary();

@@ -52,12 +52,30 @@ pub(crate) fn send_frames(target: SendTarget, frames: &[SendFrame], start: usize
         return result;
     }
 
-    for (index, frame) in frames.iter().enumerate().skip(start) {
-        let sequence = (index % u16::MAX as usize + 1) as u16;
+    let mut sequence = (start % u16::MAX as usize) as u16;
+    deliver_frames(result.target, &mut stream, frames, start, &mut sequence)
+}
+
+pub(super) fn deliver_frames(
+    target: SendTarget,
+    stream: &mut TcpStream,
+    frames: &[SendFrame],
+    start: usize,
+    sequence: &mut u16,
+) -> Delivery {
+    let mut result = Delivery {
+        target,
+        state: DeliveryState::Failed,
+        acknowledged: start,
+        total: frames.len(),
+        detail: None,
+    };
+    for frame in frames.iter().skip(start) {
+        *sequence = sequence.wrapping_add(1).max(1);
         let delivered =
-            NetworkManager::write_data_frame(&mut stream, frame.kind, &frame.data, sequence)
+            NetworkManager::write_data_frame(stream, frame.kind, &frame.data, *sequence)
                 .map_err(|_| "写入连接失败，目标可能已断开。")
-                .and_then(|()| wait_for_delivery(&mut stream, sequence));
+                .and_then(|()| wait_for_delivery(stream, *sequence));
         if let Err(error) = delivered {
             result.detail = Some(error.into());
             return result;
