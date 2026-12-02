@@ -12,6 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::{command, Emitter, Manager, State};
 
+mod received;
+use received::{IncomingClipboard, ReceiveHistory};
+
 fn load_pending_wechat_messages() -> Vec<WeChatMessage> {
     let paths = [
         AppConfig::pending_wechat_path(),
@@ -105,6 +108,7 @@ pub struct AppState {
     pub logs: Arc<Mutex<Vec<LogEntry>>>,
     pub clipboard_listener: Mutex<Option<ClipboardListener>>,
     pub clipboard_suppression: Arc<ClipboardSuppression>,
+    receive_history: Arc<Mutex<ReceiveHistory>>,
     pub minimize_to_tray: AtomicBool,
     pub wechat_monitor: Mutex<Option<WeChatMonitor>>,
     pub wechat_tracker: Arc<Mutex<MessageTracker>>,
@@ -117,6 +121,7 @@ impl Default for AppState {
             logs: Arc::new(Mutex::new(Vec::new())),
             clipboard_listener: Mutex::new(None),
             clipboard_suppression: Arc::new(ClipboardSuppression::new()),
+            receive_history: Arc::new(Mutex::new(ReceiveHistory::default())),
             minimize_to_tray: AtomicBool::new(AppConfig::load().minimize_to_tray),
             wechat_monitor: Mutex::new(None),
             wechat_tracker: Arc::new(Mutex::new(MessageTracker::with_pending(
@@ -227,70 +232,38 @@ pub fn start_server(
     config.remember_server_connection(port)?;
     config.save()?;
     state.network.lock().unwrap().set_config(config);
-    start_server_with_state(port, window.app_handle().clone(), state.inner())
+    start_listening_with_state(port, false, window.app_handle().clone(), state.inner())
 }
 
-fn start_server_with_state(
+#[command]
+pub fn start_receiver(port: u16, window: tauri::Window, state: State<AppState>) -> Result<(), String> {
+    let mut config = AppConfig::load();
+    config.remember_receiver_connection(port)?;
+    config.save()?;
+    state.network.lock().unwrap().set_config(config);
+    start_listening_with_state(port, true, window.app_handle().clone(), state.inner())
+}
+
+#[command]
+pub fn copy_received_clipboard(id: u64, state: State<AppState>) -> Result<(), String> {
+    state.receive_history.lock().map_err(|_| "接收记录暂时不可用。")?
+        .copy(id, &state.clipboard_suppression)
+}
+
+fn start_listening_with_state(
     port: u16,
+    receiver: bool,
     app_handle: tauri::AppHandle,
     state: &AppState,
 ) -> Result<(), String> {
     let network = state.network.lock().unwrap();
-    let logs = Arc::clone(&state.logs);
-    let receive_app_handle = app_handle.clone();
-    let clipboard_suppression = Arc::clone(&state.clipboard_suppression);
+    let incoming = IncomingClipboard::new(app_handle.clone(), state);
     install_network_status_logger(&network, Arc::clone(&state.logs), app_handle);
-
-    network.start_server(port, move |data, msg_type| {
-        let (data_type, content, size) = match msg_type {
-            TYPE_TEXT => {
-                let text = String::from_utf8_lossy(&data).to_string();
-                let content = ClipboardContent::Text(text.clone());
-                apply_received_clipboard(&clipboard_suppression, &content, || {
-                    crate::clipboard::set_text(&text)
-                })?;
-                ("text", text, data.len() as u64)
-            }
-            TYPE_IMAGE => match decode_image(&data) {
-                Ok((width, height, bytes)) => {
-                    let content = ClipboardContent::Image {
-                        width,
-                        height,
-                        bytes: bytes.clone(),
-                    };
-                    apply_received_clipboard(&clipboard_suppression, &content, || {
-                        crate::clipboard::set_image(width, height, bytes)
-                    })?;
-                    ("image", "图片".to_string(), data.len() as u64)
-                }
-                Err(error) => return Err(error),
-            },
-            TYPE_FILE => match save_received_file(&data, &clipboard_suppression) {
-                Ok(path) => (
-                    "file",
-                    format!("已保存: {}", path.display()),
-                    data.len() as u64,
-                ),
-                Err(error) => return Err(error),
-            },
-            TYPE_WECHAT => match decode_wechat(&data) {
-                Ok(message) => ("wechat", message.preview, data.len() as u64),
-                Err(error) => return Err(error),
-            },
-            _ => return Err(format!("Unsupported message type: {msg_type}")),
-        };
-
-        let entry = LogEntry::recv(data_type, &content, size);
-        entry.write_to_file().ok();
-        logs.lock().unwrap().push(entry.clone());
-        let _ = receive_app_handle.emit("clipboard-received", &entry);
-        if msg_type == TYPE_WECHAT {
-            if let Ok(message) = decode_wechat(&data) {
-                let _ = receive_app_handle.emit("wechat-received", &message);
-            }
-        }
-        Ok(())
-    })
+    if receiver {
+        network.start_receiver(port, move |data, kind, source| incoming.receive(data, kind, Some(source)))
+    } else {
+        network.start_server(port, move |data, kind| incoming.receive(data, kind, None))
+    }
 }
 
 #[command]
@@ -314,61 +287,9 @@ fn connect_to_server_with_state(
     state: &AppState,
 ) -> Result<(), String> {
     let network = state.network.lock().unwrap();
-    let logs = Arc::clone(&state.logs);
-    let receive_app_handle = app_handle.clone();
-    let clipboard_suppression = Arc::clone(&state.clipboard_suppression);
+    let incoming = IncomingClipboard::new(app_handle.clone(), state);
     install_network_status_logger(&network, Arc::clone(&state.logs), app_handle);
-
-    network.connect_to_server(ip, port, move |data, msg_type| {
-        let (data_type, content, size) = match msg_type {
-            TYPE_TEXT => {
-                let text = String::from_utf8_lossy(&data).to_string();
-                let content = ClipboardContent::Text(text.clone());
-                apply_received_clipboard(&clipboard_suppression, &content, || {
-                    crate::clipboard::set_text(&text)
-                })?;
-                ("text", text, data.len() as u64)
-            }
-            TYPE_IMAGE => match decode_image(&data) {
-                Ok((width, height, bytes)) => {
-                    let content = ClipboardContent::Image {
-                        width,
-                        height,
-                        bytes: bytes.clone(),
-                    };
-                    apply_received_clipboard(&clipboard_suppression, &content, || {
-                        crate::clipboard::set_image(width, height, bytes)
-                    })?;
-                    ("image", "图片".to_string(), data.len() as u64)
-                }
-                Err(error) => return Err(error),
-            },
-            TYPE_FILE => match save_received_file(&data, &clipboard_suppression) {
-                Ok(path) => (
-                    "file",
-                    format!("已保存: {}", path.display()),
-                    data.len() as u64,
-                ),
-                Err(error) => return Err(error),
-            },
-            TYPE_WECHAT => match decode_wechat(&data) {
-                Ok(message) => ("wechat", message.preview, data.len() as u64),
-                Err(error) => return Err(error),
-            },
-            _ => return Err(format!("Unsupported message type: {msg_type}")),
-        };
-
-        let entry = LogEntry::recv(data_type, &content, size);
-        entry.write_to_file().ok();
-        logs.lock().unwrap().push(entry.clone());
-        let _ = receive_app_handle.emit("clipboard-received", &entry);
-        if msg_type == TYPE_WECHAT {
-            if let Ok(message) = decode_wechat(&data) {
-                let _ = receive_app_handle.emit("wechat-received", &message);
-            }
-        }
-        Ok(())
-    })
+    network.connect_to_server(ip, port, move |data, kind| incoming.receive(data, kind, None))
 }
 
 pub fn restore_saved_connection(
@@ -388,7 +309,8 @@ pub fn restore_saved_connection(
     }
 
     match config.startup_connection()? {
-        StartupConnection::Server { port } => start_server_with_state(port, app_handle, state),
+        StartupConnection::Server { port } => start_listening_with_state(port, false, app_handle, state),
+        StartupConnection::Receiver { port } => start_listening_with_state(port, true, app_handle, state),
         StartupConnection::Client { ip, port } => {
             connect_to_server_with_state(&ip, port, app_handle, state)
         }
@@ -507,14 +429,18 @@ fn start_wechat_monitor_with_config(
                 .lock()
                 .map_err(|_| "Network state is unavailable".to_string())
                 .and_then(|net| {
+                    if net.is_receive_only() {
+                        return Ok(false);
+                    }
                     if net.get_status() != ConnectionStatus::Connected {
                         return Err("Not connected".to_string());
                     }
-                    net.send_wechat(&message)
+                    net.send_wechat(&message).map(|()| true)
                 });
 
             match delivery {
-                Ok(()) => {
+                Ok(false) => false,
+                Ok(true) => {
                     if let Ok(mut previous) = last_delivery_failure.lock() {
                         *previous = None;
                     }
@@ -611,6 +537,8 @@ pub fn get_logs(state: State<AppState>) -> Vec<LogEntry> {
 
 #[command]
 pub fn clear_logs(state: State<AppState>) {
+    let mut history = state.receive_history.lock().unwrap();
+    history.clear();
     state.logs.lock().unwrap().clear();
 }
 
@@ -642,15 +570,20 @@ pub fn start_clipboard_monitor(
             let result = network
                 .lock()
                 .map_err(|_| "Network state is unavailable".to_string())
-                .and_then(|net| send_clipboard_content(&net, content));
+                .and_then(|net| {
+                    if net.is_receive_only() {
+                        return Ok(false);
+                    }
+                    send_clipboard_content(&net, content).map(|()| true)
+                });
 
-            if result.is_ok() {
+            if matches!(result, Ok(true)) {
                 let entry = LogEntry::send(data_type, &summary, size);
                 entry.write_to_file().ok();
                 logs.lock().unwrap().push(entry.clone());
                 let _ = window_clone.app_handle().emit("clipboard-changed", &entry);
             }
-            result
+            result.map(|_| ())
         },
         move |diagnostic| {
             let entry = LogEntry::info("clipboard-monitor", &diagnostic);
@@ -710,26 +643,6 @@ where
         return Err(error);
     }
     Ok(())
-}
-
-fn save_received_file(
-    payload: &[u8],
-    suppression: &ClipboardSuppression,
-) -> Result<std::path::PathBuf, String> {
-    let (filename, contents) = decode_file(payload)?;
-    let directory = dirs::download_dir()
-        .unwrap_or_else(|| AppConfig::config_dir().join("downloads"))
-        .join("ClipShare");
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let target = directory.join(filename);
-    std::fs::write(&target, contents).map_err(|error| error.to_string())?;
-    let target_string = target.to_string_lossy().into_owned();
-    let clipboard_content = ClipboardContent::Files(vec![target_string.clone()]);
-    apply_received_clipboard(suppression, &clipboard_content, || {
-        crate::clipboard::set_files(&[target_string])
-    })?;
-    cleanup_received_files(&directory, &target);
-    Ok(target)
 }
 
 fn select_received_files_for_cleanup(

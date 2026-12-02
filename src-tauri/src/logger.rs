@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{BufWriter, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use chrono::Local;
 
@@ -13,6 +14,12 @@ pub struct LogEntry {
     pub data_type: String,
     pub content: String,
     pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<IpAddr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub copy_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oldest_copy_id: Option<u64>,
 }
 
 impl LogEntry {
@@ -23,6 +30,9 @@ impl LogEntry {
             data_type: data_type.to_string(),
             content: content.to_string(),
             size,
+            source: None,
+            copy_id: None,
+            oldest_copy_id: None,
         }
     }
 
@@ -33,6 +43,9 @@ impl LogEntry {
             data_type: data_type.to_string(),
             content: content.to_string(),
             size,
+            source: None,
+            copy_id: None,
+            oldest_copy_id: None,
         }
     }
 
@@ -43,6 +56,9 @@ impl LogEntry {
             data_type: String::new(),
             content: content.to_string(),
             size: 0,
+            source: None,
+            copy_id: None,
+            oldest_copy_id: None,
         }
     }
 
@@ -53,6 +69,9 @@ impl LogEntry {
             data_type: data_type.to_string(),
             content: content.to_string(),
             size: 0,
+            source: None,
+            copy_id: None,
+            oldest_copy_id: None,
         }
     }
 

@@ -53,6 +53,7 @@ pub fn run() {
             get_connection_info,
             get_local_addresses,
             copy_local_text,
+            copy_received_clipboard,
             updates::get_update_info,
             updates::open_release_downloads,
             #[cfg(windows)]
@@ -60,6 +61,7 @@ pub fn run() {
             #[cfg(windows)]
             updates::install_app_update,
             start_server,
+            start_receiver,
             connect_to_server,
             disconnect,
             send_text,

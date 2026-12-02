@@ -10,6 +10,9 @@ use std::time::Duration;
 use crate::protocol::*;
 use serde::Serialize;
 
+mod receiver;
+use receiver::{ReceiveBudget, ReceiverGroup};
+
 const MAX_MESSAGE_SIZE: usize = 100 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(not(test))]
@@ -44,6 +47,16 @@ pub enum ConnectionStatus {
 pub enum ConnectionEndpoint {
     Server { port: u16 },
     Client { address: String },
+    Receiver { port: u16 },
+}
+
+impl ConnectionEndpoint {
+    fn listen_port(&self) -> Option<u16> {
+        match self {
+            Self::Server { port } | Self::Receiver { port } => Some(*port),
+            Self::Client { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -51,9 +64,17 @@ pub struct ConnectionSnapshot {
     pub status: ConnectionStatus,
     pub endpoint: Option<ConnectionEndpoint>,
     pub peer: Option<IpAddr>,
+    pub peer_count: usize,
     pub reason: &'static str,
     #[serde(skip)]
     session_id: u64,
+}
+
+struct StatusUpdate {
+    status: ConnectionStatus,
+    reason: &'static str,
+    peer: Option<IpAddr>,
+    peer_count: usize,
 }
 
 type ReceiveHandler = Arc<dyn Fn(Vec<u8>, u8) -> Result<(), String> + Send + Sync + 'static>;
@@ -82,6 +103,7 @@ enum ConnectionEnd {
     HeartbeatTimeout,
     PeerClosed,
     ProtocolError,
+    ReceiveBudgetExceeded,
     ReceiveHandlerPanicked,
 }
 
@@ -92,6 +114,7 @@ impl ConnectionEnd {
             Self::HeartbeatTimeout => "heartbeat timeout; retrying",
             Self::PeerClosed => "peer closed connection; retrying",
             Self::ProtocolError => "network protocol error; retrying",
+            Self::ReceiveBudgetExceeded => "receive queue is busy; retrying",
             Self::ReceiveHandlerPanicked => "receive handler failed; retrying",
         }
     }
@@ -108,6 +131,7 @@ pub struct NetworkManager {
     status: Arc<Mutex<ConnectionSnapshot>>,
     sender: Arc<Mutex<Option<TcpStream>>>,
     receiver: Arc<Mutex<Option<TcpStream>>>,
+    receiver_group: Mutex<Option<Arc<ReceiverGroup>>>,
     config: Arc<Mutex<AppConfig>>,
     session: Arc<AtomicU64>,
     next_sequence: AtomicU16,
@@ -123,11 +147,13 @@ impl NetworkManager {
                 status: ConnectionStatus::Disconnected,
                 endpoint: None,
                 peer: None,
+                peer_count: 0,
                 reason: "idle",
                 session_id: 0,
             })),
             sender: Arc::new(Mutex::new(None)),
             receiver: Arc::new(Mutex::new(None)),
+            receiver_group: Mutex::new(None),
             config: Arc::new(Mutex::new(AppConfig::load())),
             session: Arc::new(AtomicU64::new(0)),
             next_sequence: AtomicU16::new(1),
@@ -149,6 +175,13 @@ impl NetworkManager {
         self.status.lock().unwrap().clone()
     }
 
+    pub fn is_receive_only(&self) -> bool {
+        matches!(
+            self.status.lock().unwrap().endpoint,
+            Some(ConnectionEndpoint::Receiver { .. })
+        )
+    }
+
     pub fn set_status_handler<F>(&self, handler: F)
     where
         F: Fn(ConnectionStatus, &str) + Send + Sync + 'static,
@@ -164,14 +197,32 @@ impl NetworkManager {
         reason: &'static str,
         peer: Option<IpAddr>,
     ) {
+        let update = StatusUpdate {
+            status: next,
+            reason,
+            peer,
+            peer_count: usize::from(peer.is_some()),
+        };
+        Self::apply_status_update(status, status_handler, session_id, update);
+    }
+
+    fn apply_status_update(
+        status: &Mutex<ConnectionSnapshot>,
+        status_handler: &Arc<Mutex<Option<StatusHandler>>>,
+        session_id: u64,
+        update: StatusUpdate,
+    ) {
         let changed = match status.lock() {
             Ok(mut current) if current.session_id == session_id => {
                 // Starting from an already idle session should not publish a disconnect event.
-                let changed = current.status != next || current.peer != peer
-                    || (current.reason != reason && reason != "manual disconnect");
-                current.status = next;
-                current.reason = reason;
-                current.peer = peer;
+                let changed = current.status != update.status
+                    || current.peer != update.peer
+                    || current.peer_count != update.peer_count
+                    || (current.reason != update.reason && update.reason != "manual disconnect");
+                current.status = update.status;
+                current.reason = update.reason;
+                current.peer = update.peer;
+                current.peer_count = update.peer_count;
                 changed
             }
             _ => false,
@@ -185,7 +236,7 @@ impl NetworkManager {
             .ok()
             .and_then(|handler| handler.clone());
         if let Some(handler) = handler {
-            let _ = catch_unwind(AssertUnwindSafe(|| handler(next, reason)));
+            let _ = catch_unwind(AssertUnwindSafe(|| handler(update.status, update.reason)));
         }
     }
 
@@ -212,6 +263,9 @@ impl NetworkManager {
 
     fn stop_current_session(&self) {
         let session_id = self.replace_session(None);
+        if let Some(group) = self.receiver_group.lock().unwrap().take() {
+            group.stop();
+        }
         self.fail_ack_waiters();
         self.close_streams();
         Self::transition_status(
@@ -267,6 +321,7 @@ impl NetworkManager {
         on_receive: ReceiveHandler,
         sender: Arc<Mutex<Option<TcpStream>>>,
         ack_waiters: Arc<Mutex<HashMap<u16, AckWaiter>>>,
+        budget: Option<&ReceiveBudget>,
     ) -> ConnectionEnd {
         let mut processed_sequences = HashSet::new();
         let mut processed_sequence_order = VecDeque::new();
@@ -302,9 +357,19 @@ impl NetworkManager {
                     if h.data_len as usize > MAX_MESSAGE_SIZE {
                         return ConnectionEnd::ProtocolError;
                     }
+                    let _reservation = match budget {
+                        Some(budget) => match budget.reserve(h.data_len as usize) {
+                            Some(reservation) => Some(reservation),
+                            None => return ConnectionEnd::ReceiveBudgetExceeded,
+                        },
+                        None => None,
+                    };
                     let mut data = vec![0u8; h.data_len as usize];
                     if let Err(error) = receiver.read_exact(&mut data) {
                         return Self::connection_end_from_io(&error);
+                    }
+                    if session.load(Ordering::SeqCst) != session_id {
+                        return ConnectionEnd::Stopped;
                     }
 
                     if h.sequence != 0 && processed_sequences.contains(&h.sequence) {
@@ -486,18 +551,24 @@ impl NetworkManager {
         stream.set_read_timeout(Some(HEARTBEAT_TIMEOUT))
     }
 
-    pub fn start_server<F, R>(&self, port: u16, on_receive: F) -> Result<(), String>
-    where
-        F: Fn(Vec<u8>, u8) -> R + Send + Sync + 'static,
-        R: ReceiveOutcome,
-    {
+    fn start_listener(&self, endpoint: ConnectionEndpoint) -> Result<(TcpListener, u64), String> {
+        let port = endpoint.listen_port().expect("listener endpoint");
+        let replacing_listener = self.status.lock().unwrap().endpoint.as_ref()
+            .and_then(ConnectionEndpoint::listen_port) == Some(port);
         self.disconnect();
-        let session_id = self.replace_session(Some(ConnectionEndpoint::Server { port }));
-        let on_receive: ReceiveHandler =
-            Arc::new(move |data, msg_type| on_receive(data, msg_type).into_receive_result());
-
-        let addr = format!("0.0.0.0:{}", port);
-        let listener = match TcpListener::bind(&addr) {
+        let session_id = self.replace_session(Some(endpoint));
+        let mut bound = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
+        // A previous accept loop can still own its socket briefly while exiting.
+        if replacing_listener {
+            for _ in 0..20 {
+                if !matches!(&bound, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+                bound = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
+            }
+        }
+        let listener = match bound {
             Ok(listener) => listener,
             Err(error) => {
                 Self::transition_status(
@@ -530,6 +601,17 @@ impl NetworkManager {
             "server listening",
             None,
         );
+        Ok((listener, session_id))
+    }
+
+    pub fn start_server<F, R>(&self, port: u16, on_receive: F) -> Result<(), String>
+    where
+        F: Fn(Vec<u8>, u8) -> R + Send + Sync + 'static,
+        R: ReceiveOutcome,
+    {
+        let (listener, session_id) = self.start_listener(ConnectionEndpoint::Server { port })?;
+        let on_receive: ReceiveHandler =
+            Arc::new(move |data, msg_type| on_receive(data, msg_type).into_receive_result());
 
         let sender = self.sender.clone();
         let receiver = self.receiver.clone();
@@ -588,6 +670,7 @@ impl NetworkManager {
                         on_receive.clone(),
                         sender.clone(),
                         ack_waiters.clone(),
+                        None,
                     );
                     Self::fail_ack_waiters_for(&ack_waiters);
                     heartbeat_stop.store(true, Ordering::SeqCst);
@@ -725,6 +808,7 @@ impl NetworkManager {
                             target.on_receive.clone(),
                             sender.clone(),
                             ack_waiters.clone(),
+                            None,
                         );
                         Self::fail_ack_waiters_for(&ack_waiters);
                         heartbeat_stop.store(true, Ordering::SeqCst);
@@ -775,6 +859,9 @@ impl NetworkManager {
     }
 
     fn send_frame(&self, msg_type: u8, data: &[u8], sequence: u16) -> Result<(), String> {
+        if self.is_receive_only() {
+            return Err("Receive-only mode does not send clipboard content".to_string());
+        }
         if data.len() > MAX_MESSAGE_SIZE {
             return Err("Message exceeds the 100 MB transfer limit".to_string());
         }
@@ -956,6 +1043,14 @@ mod tests {
             .all(|manager| manager.get_status() == ConnectionStatus::Connected));
     }
 
+    fn wait_for_peer_count(receiver: &NetworkManager, expected: usize) {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while receiver.connection_snapshot().peer_count != expected && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(receiver.connection_snapshot().peer_count, expected);
+    }
+
     #[test]
     fn connection_snapshot_reports_listener_peer_and_disconnect() {
         let port = available_port();
@@ -1026,6 +1121,64 @@ mod tests {
         );
         client.disconnect();
         server.disconnect();
+    }
+
+    #[test]
+    fn receive_only_listener_keeps_senders_independent() {
+        let port = available_port();
+        let receiver = NetworkManager::new();
+        let first = NetworkManager::new();
+        let second = NetworkManager::new();
+        let (received_tx, received_rx) = mpsc::channel();
+        let loopback: IpAddr = "127.0.0.1".parse().unwrap();
+
+        receiver.start_receiver(port, move |data, kind, source| {
+            received_tx.send((data, kind, source)).unwrap();
+        }).unwrap();
+        first.connect_to_server("127.0.0.1", port, |_, _| {}).unwrap();
+        second.connect_to_server("127.0.0.1", port, |_, _| {}).unwrap();
+        wait_for_connected(&[&receiver, &first, &second]);
+        wait_for_peer_count(&receiver, 2);
+
+        thread::scope(|scope| {
+            let one = scope.spawn(|| first.send_text("from first"));
+            let two = scope.spawn(|| second.send_text("from second"));
+            one.join().unwrap().unwrap();
+            two.join().unwrap().unwrap();
+        });
+        let mut transfers: Vec<_> = (0..2)
+            .map(|_| received_rx.recv_timeout(Duration::from_secs(1)).unwrap())
+            .collect();
+        transfers.sort_unstable();
+        assert_eq!(transfers, [
+            (b"from first".to_vec(), TYPE_TEXT, loopback),
+            (b"from second".to_vec(), TYPE_TEXT, loopback),
+        ]);
+
+        assert!(receiver.send_text("must remain local").is_err());
+        assert_eq!(receiver.connection_snapshot().peer_count, 2);
+        first.disconnect();
+        wait_for_peer_count(&receiver, 1);
+        assert_eq!(receiver.get_status(), ConnectionStatus::Connected);
+        second.send_text("still connected").unwrap();
+        assert_eq!(
+            received_rx.recv_timeout(Duration::from_secs(1)).unwrap().0,
+            b"still connected"
+        );
+        receiver.disconnect();
+        second.disconnect();
+        assert_eq!(receiver.connection_snapshot().peer_count, 0);
+    }
+
+    #[test]
+    fn receive_only_and_pairing_can_switch_on_the_same_port() {
+        let port = available_port();
+        let manager = NetworkManager::new();
+        manager.start_server(port, |_, _| {}).unwrap();
+        manager.start_receiver(port, |_, _, _| {}).unwrap();
+        manager.start_server(port, |_, _| {}).unwrap();
+        assert_eq!(manager.connection_snapshot().endpoint, Some(ConnectionEndpoint::Server { port }));
+        manager.disconnect();
     }
 
     #[test]

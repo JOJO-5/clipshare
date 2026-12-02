@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $settingsPanel = Get-Content -LiteralPath (Join-Path $repoRoot 'src\components\SettingsPanel.tsx') -Raw
 $commands = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\src\commands.rs') -Raw
+$received = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\src\commands\received.rs') -Raw
 $clipboard = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\src\clipboard.rs') -Raw
 $network = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\src\network.rs') -Raw
 $protocol = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\src\protocol.rs') -Raw
@@ -17,7 +18,7 @@ $config = Get-Content -LiteralPath (Join-Path $repoRoot 'src-tauri\src\config.rs
 if ($settingsPanel -notmatch "invoke<Config>\('save_preferences'" -or $commands -notmatch 'config.port = saved.port') {
     throw 'Saving preferences must preserve the connection endpoint used at startup.'
 }
-if ($commands -notmatch 'set_files\(' -or $clipboard -notmatch 'FileList[\s\S]*write_clipboard') {
+if ($received -notmatch 'set_files\(' -or $clipboard -notmatch 'FileList[\s\S]*write_clipboard') {
     throw 'Received files must be written back as a Windows file-list clipboard payload.'
 }
 if ($network -notmatch 'send_with_ack\(TYPE_TEXT' -or $network -notmatch 'send_with_ack\(TYPE_IMAGE' -or $network -notmatch 'send_with_ack\(TYPE_FILE') {

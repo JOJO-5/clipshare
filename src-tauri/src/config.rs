@@ -33,6 +33,7 @@ pub struct AppConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StartupConnection {
     Server { port: u16 },
+    Receiver { port: u16 },
     Client { ip: String, port: u16 },
 }
 
@@ -98,10 +99,18 @@ impl AppConfig {
         Ok(())
     }
 
+    pub fn remember_receiver_connection(&mut self, port: u16) -> Result<(), String> {
+        self.remember_server_connection(port)?;
+        self.role = "receiver".to_string();
+        Ok(())
+    }
+
     pub fn startup_connection(&self) -> Result<StartupConnection, String> {
         match self.role.as_str() {
             "server" if self.port > 0 => Ok(StartupConnection::Server { port: self.port }),
             "server" => Err("Saved server port is invalid".to_string()),
+            "receiver" if self.port > 0 => Ok(StartupConnection::Receiver { port: self.port }),
+            "receiver" => Err("Saved receiver port is invalid".to_string()),
             "client" => {
                 let ip = self.target_ip.trim();
                 if ip.is_empty() {
@@ -231,6 +240,14 @@ mod tests {
                 port: 18789,
             }
         );
+    }
+
+    #[test]
+    fn saved_receiver_config_restores_receive_only_on_startup() {
+        let mut config = AppConfig::default();
+        config.remember_receiver_connection(18789).unwrap();
+        let saved: AppConfig = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert_eq!(saved.startup_connection().unwrap(), StartupConnection::Receiver { port: 18789 });
     }
 
     #[test]

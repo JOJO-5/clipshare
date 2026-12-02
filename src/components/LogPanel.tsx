@@ -10,6 +10,9 @@ export interface LogEntry {
   dataType: string
   content: string
   size: number
+  source?: string
+  copy_id?: number
+  oldest_copy_id?: number
 }
 
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
@@ -37,8 +40,24 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
   const [showDiagnostics, setShowDiagnostics] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
+  const [copying, setCopying] = useState<number>()
   const [modal, modalContext] = Modal.useModal()
   const entries = (showDiagnostics ? [...logs] : logs.filter(entry => entry.type !== 'info')).reverse()
+  const oldestCopyId = logs.reduce((oldest, entry) => Math.max(oldest, entry.oldest_copy_id ?? 0), 0)
+
+  const copyReceived = async (id: number) => {
+    setError('')
+    setNotice('')
+    setCopying(id)
+    try {
+      await invoke('copy_received_clipboard', { id })
+      setNotice('已重新复制到本机剪贴板')
+    } catch (cause) {
+      setError('复制失败。' + errorText(cause))
+    } finally {
+      setCopying(undefined)
+    }
+  }
 
   const copyDiagnostics = async () => {
     setError('')
@@ -96,20 +115,35 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
         <ul className="log-list">
           {entries.map((entry, index) => {
             const Direction = directionIcons[entry.type] ?? SwapOutlined
+            const copyId = entry.copy_id
             return (
               <li className="log-entry" key={entry.time + entry.type + ':' + (entries.length - index)}>
                 <span className="log-icon" data-kind={entry.type} aria-hidden="true"><Direction /></span>
                 <div className="log-entry-body">
                   <div className="log-entry-heading">
-                    <span className="log-kind" data-kind={entry.type}>
-                      {actions[entry.type] ?? '记录'}{kinds[entry.dataType] ? ' · ' + kinds[entry.dataType] : ''}
-                    </span>
+                    <div className="log-meta">
+                      <span className="log-kind" data-kind={entry.type}>
+                        {actions[entry.type] ?? '记录'}{kinds[entry.dataType] ? ' · ' + kinds[entry.dataType] : ''}
+                      </span>
+                      {entry.source && <span className="log-source">来自 {entry.source}</span>}
+                    </div>
                     <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
                   </div>
                   <div className="log-payload">
                     <p>{entry.content}</p>
                     {entry.size > 0 && <span className="log-size">{formatSize(entry.size)}</span>}
                   </div>
+                  {copyId !== undefined && copyId >= oldestCopyId && (
+                    <Button
+                      size="small"
+                      className="log-copy"
+                      loading={copying === copyId}
+                      disabled={copying !== undefined && copying !== copyId}
+                      onClick={() => void copyReceived(copyId)}
+                    >
+                      重新复制
+                    </Button>
+                  )}
                 </div>
               </li>
             )

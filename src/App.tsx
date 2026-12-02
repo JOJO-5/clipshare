@@ -20,6 +20,7 @@ interface WeChatMessage {
   content: string
   timestamp: number
   unread_count: number
+  source?: string
 }
 
 const WECHAT_NOTIFICATION_DEDUP_WINDOW_MS = 30_000
@@ -66,15 +67,20 @@ function combineWechatMessages(messages: WeChatMessage[]) {
   }
 }
 
-function latestClipboardTransfer(logs: LogEntry[]) {
+function latestClipboardTransfer(logs: LogEntry[], receiving: boolean) {
   const kinds: Record<string, string> = { text: '文本', image: '图片', file: '文件' }
   for (let index = logs.length - 1; index >= 0; index--) {
     const entry = logs[index]
     const kind = kinds[entry.dataType]
-    if (kind && (entry.type === 'send' || entry.type === 'recv')) {
-      return `最近${entry.type === 'send' ? '发送' : '接收'}${kind} · ${formatLogTime(entry.time)}`
+    if (kind && (receiving ? entry.type === 'recv' && entry.source : entry.type === 'send' || entry.type === 'recv')) {
+      const source = entry.source ? ` · 来自 ${entry.source}` : ''
+      return `最近${entry.type === 'send' ? '发送' : '接收'}${kind}${source} · ${formatLogTime(entry.time)}`
     }
   }
+}
+
+function logKey(entry: LogEntry) {
+  return JSON.stringify([entry.time, entry.type, entry.content, entry.source, entry.copy_id])
 }
 
 function App() {
@@ -224,6 +230,7 @@ function App() {
             dataType: 'wechat',
             content: `${event.payload.sender}: ${preview}`,
             size: 0,
+            source: event.payload.source,
           })
           const openMessage = () => {
             const messages = wechatNotificationGroups.current.get(groupKey) ?? [receivedMessage]
@@ -300,8 +307,8 @@ function App() {
       try {
         const initialLogs = await invoke<LogEntry[]>('get_logs')
         setLogs(prev => {
-          const existing = new Set(prev.map(entry => `${entry.time}:${entry.type}:${entry.content}`))
-          const missing = initialLogs.filter(entry => !existing.has(`${entry.time}:${entry.type}:${entry.content}`))
+          const existing = new Set(prev.map(logKey))
+          const missing = initialLogs.filter(entry => !existing.has(logKey(entry)))
           return [...missing, ...prev].slice(-500)
         })
       } catch (error) {
@@ -373,7 +380,12 @@ function App() {
           items={[
             {
               key: 'config', label: '设备连接', icon: <ApiOutlined aria-hidden="true" />, children: config ? (
-                <ConfigPanel config={config} connection={connection} lastTransfer={latestClipboardTransfer(logs)} onConnectionChange={refreshConnection} />
+                <ConfigPanel
+                  config={config}
+                  connection={connection}
+                  lastTransfer={latestClipboardTransfer(logs, connection?.endpoint?.role === 'receiver')}
+                  onConnectionChange={refreshConnection}
+                />
               ) : configPlaceholder,
             },
             { key: 'log', label: '传输记录', icon: <SwapOutlined aria-hidden="true" />, children: <LogPanel logs={logs} onClear={clearLogs} /> },

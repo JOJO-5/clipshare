@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Input, InputNumber, Modal, Radio, Select, type InputRef } from 'antd'
-import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined } from '@ant-design/icons'
+import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined, TeamOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
-import { DEFAULT_PORT, errorText, parseAddress, type Config, type ConnectionSnapshot } from '../connection'
+import { DEFAULT_PORT, errorText, parseAddress, type Config, type ConnectionRole, type ConnectionSnapshot } from '../connection'
 import transferArt from '../assets/lan-transfer.webp'
 
 interface Props {
@@ -21,7 +21,9 @@ function connectionError(error: unknown) {
 }
 
 export function ConfigPanel({ config, connection, lastTransfer, onConnectionChange }: Props) {
-  const [role, setRole] = useState(config.role === 'client' ? 'client' : 'server')
+  const [role, setRole] = useState<ConnectionRole>(
+    config.role === 'client' || config.role === 'receiver' ? config.role : 'server',
+  )
   const [address, setAddress] = useState(config.target_ip ? config.target_ip + ':' + config.target_port : '')
   const [port, setPort] = useState<number | null>(config.port)
   const [addresses, setAddresses] = useState<string[] | null>(null)
@@ -43,12 +45,12 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
   const parsedAddress = parseAddress(address)
   const target = parsedAddress ? parsedAddress.ip + ':' + parsedAddress.port : null
   const sameEndpoint = endpoint !== null && (
-    endpoint.role === 'server' ? role === 'server' && endpoint.port === port : role === 'client' && endpoint.address === target
+    endpoint.role === 'client' ? role === 'client' && endpoint.address === target : endpoint.role === role && endpoint.port === port
   )
   const ip = addresses?.includes(selectedIp) ? selectedIp : addresses?.[0]
-  const addressPort = endpoint?.role === 'server' ? endpoint.port : port
+  const addressPort = endpoint && endpoint.role === role && endpoint.role !== 'client' ? endpoint.port : port
   const localAddress = ip && addressPort ? ip + ':' + addressPort : ''
-  const runtimeError = !error && role === 'server' && connection?.status === 'disconnected'
+  const runtimeError = !error && role !== 'client' && connection?.status === 'disconnected'
     && connection.reason === 'server bind failed'
 
   const copyAddress = async () => {
@@ -81,7 +83,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
       addressInput.current?.focus()
       return
     }
-    if (role === 'server' && (port === null || !Number.isInteger(port) || port < 1 || port > 65535)) {
+    if (role !== 'client' && (port === null || !Number.isInteger(port) || port < 1 || port > 65535)) {
       setError('请输入 1–65535 之间的监听端口。')
       return
     }
@@ -97,8 +99,8 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
         })
         if (!confirmed) return
       }
-      if (role === 'server') {
-        await invoke('start_server', { port })
+      if (role !== 'client') {
+        await invoke(role === 'receiver' ? 'start_receiver' : 'start_server', { port })
       } else if (parsedAddress) {
         await invoke('connect_to_server', parsedAddress)
       }
@@ -110,12 +112,13 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
     }
   }
 
-  const stopLabel = connection?.status === 'connected'
-    ? '断开连接'
-    : endpoint?.role === 'server' ? '停止等待' : '停止连接'
-  const connectLabel = role === 'server'
-    ? endpoint?.role === 'server' ? '更改监听端口' : active ? '切换到等待' : '开始等待'
-    : active ? '切换并连接' : '连接设备'
+  const stopLabel = endpoint?.role === 'receiver' ? '停止接收'
+    : connection?.status === 'connected' ? '断开连接'
+      : endpoint?.role === 'server' ? '停止等待' : '停止连接'
+  const connectLabel = role === 'client' ? (active ? '切换并连接' : '连接设备')
+    : endpoint?.role === role ? '更改监听端口'
+      : role === 'receiver' ? (active ? '切换到接收' : '开始接收')
+        : active ? '切换到等待' : '开始等待'
 
   return (
     <section className="connection-panel">
@@ -139,10 +142,11 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
           >
             <Radio.Button value="server"><DesktopOutlined aria-hidden="true" /> 等待另一台连接</Radio.Button>
             <Radio.Button value="client"><LoginOutlined aria-hidden="true" /> 连接另一台</Radio.Button>
+            <Radio.Button value="receiver"><TeamOutlined aria-hidden="true" /> 多设备接收</Radio.Button>
           </Radio.Group>
         </fieldset>
 
-        {role === 'server' ? (
+        {role !== 'client' ? (
           <div className="address-card">
             <div className="address-heading">本机连接地址</div>
             <div className="address-row">
@@ -163,7 +167,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
               {localAddress ? (
                 <Button
                   onClick={() => void copyAddress()}
-                  icon={copiedAddress === localAddress ? <CheckOutlined /> : <CopyOutlined />}
+                  icon={copiedAddress === localAddress ? <CheckOutlined aria-hidden="true" /> : <CopyOutlined aria-hidden="true" />}
                   aria-live="polite"
                 >
                   {copiedAddress === localAddress ? '已复制' : '复制地址'}
@@ -173,7 +177,8 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
               )}
             </div>
             <p className="hint">
-              {endpoint?.role === 'server'
+              {role === 'receiver' ? '发送端选择「连接另一台」并粘贴此地址。请在可信局域网使用。'
+                : endpoint?.role === 'server'
                 ? '在另一台设备上选择「连接另一台」，然后粘贴此地址。'
                 : '开始等待后，在另一台设备上粘贴此地址。'}
             </p>
@@ -226,12 +231,14 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
             <span>对端 <strong>{connection.peer ?? (endpoint?.role === 'client' && endpoint.address)}</strong></span>
           )}
           {connection?.status === 'connecting' && endpoint?.role === 'client' && <span>目标 {endpoint.address}</span>}
-          <span aria-live="polite" className="last-transfer">{lastTransfer ?? '连接后，复制即可同步'}</span>
+          <span aria-live="polite" className="last-transfer">
+            {lastTransfer ?? (role === 'receiver' ? '仅接收，收到的内容会进入本机剪贴板' : '连接后，复制即可同步')}
+          </span>
         </div>
         <div className="connection-buttons">
           {active && <Button onClick={() => void stop()} disabled={busy}>{stopLabel}</Button>}
           {!sameEndpoint && (
-            <Button type="primary" icon={<ArrowRightOutlined />} iconPosition="end" disabled={!connection} loading={busy} onClick={() => void connect()}>
+            <Button type="primary" icon={<ArrowRightOutlined aria-hidden="true" />} iconPosition="end" disabled={!connection} loading={busy} onClick={() => void connect()}>
               {connectLabel}
             </Button>
           )}

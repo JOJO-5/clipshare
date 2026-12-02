@@ -1,4 +1,5 @@
 export const DEFAULT_PORT = 9527
+export type ConnectionRole = 'server' | 'client' | 'receiver'
 
 export interface Config {
   role: string
@@ -17,8 +18,9 @@ export interface Config {
 
 export type ConnectionSnapshot = {
   status: 'disconnected' | 'connecting' | 'connected'
-  endpoint: { role: 'server'; port: number } | { role: 'client'; address: string } | null
+  endpoint: { role: 'server' | 'receiver'; port: number } | { role: 'client'; address: string } | null
   peer: string | null
+  peer_count: number
   reason: string
 }
 

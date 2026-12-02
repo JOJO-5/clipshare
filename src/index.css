@@ -244,6 +244,9 @@ body { overflow: hidden; }
 .log-icon[data-kind="recv"] { color: #185c45; background: #e2f4ec; }
 .log-icon[data-kind="error"] { color: var(--danger); background: #fae9ee; }
 .log-entry-body { min-width: 0; }
+.log-meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 10px; }
+.log-source { color: var(--muted); font-size: 12px; overflow-wrap: anywhere; }
+.log-copy { margin-top: 6px; }
 .log-entry-heading, .log-payload { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; }
 .log-kind { color: var(--ink); font-size: 13px; font-weight: 700; }
 .log-kind[data-kind="error"] { color: var(--danger); }
@@ -275,7 +278,7 @@ button:focus-visible, summary:focus-visible, [role="tab"]:focus-visible {
   .connection-setup { grid-template-columns: minmax(0, 1fr); gap: 11px; }
   .role-field legend { margin-bottom: 4px; }
   .role-switch { flex-direction: row; }
-  .role-switch .ant-radio-button-wrapper { flex: 1; justify-content: center; min-height: 34px; border-color: var(--line); }
+  .role-switch .ant-radio-button-wrapper { flex: 1; justify-content: center; min-height: 34px; padding-inline: 5px; border-color: var(--line); }
   .address-card { gap: 5px; }
   .address-row, #target-address { min-height: 38px; }
   .address-row { padding-block: 2px; }
@@ -288,8 +291,8 @@ button:focus-visible, summary:focus-visible, [role="tab"]:focus-visible {
 
 @media (max-width: 719px) and (max-height: 470px) {
   .app-header { padding-block: 5px; }
-  .connection-panel { padding-block: 8px; gap: 8px; }
-  .connection-hero { min-height: 72px; padding-block: 9px; }
+  .connection-panel { padding-block: 8px; gap: 6px; }
+  .connection-hero { min-height: 68px; padding-block: 8px; }
   .transfer-art { right: 0; }
   .hero-copy h2 { font-size: 22px; }
   .hero-copy p { font-size: 12px; }
