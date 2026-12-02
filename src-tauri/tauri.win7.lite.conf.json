@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "windows": {
+      "webviewInstallMode": { "type": "skip", "path": null },
+      "nsis": {
+        "template": "./nsis/win7-lite.nsi",
+        "installerHooks": null
+      }
+    }
+  }
+}

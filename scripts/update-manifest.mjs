@@ -13,10 +13,11 @@ export function buildManifest(directory, repository, tag, notes = '') {
     ['windows-win7-x86_64', `ClipShare.Win7_${version}_x64-setup.exe`],
     ['windows-x86_64-nsis', `ClipShare_${version}_x64-setup.exe`],
     ['windows-x86_64-msi', `ClipShare_${version}_x64_en-US.msi`],
+    ['windows-win7-x86_64-lite', `ClipShare.Win7.Lite_${version}_x64-setup.exe`],
   ];
   for (const [target, filename] of assets) {
     if (!existsSync(join(directory, filename))) {
-      if (prerelease && target === 'windows-x86_64-msi') continue;
+      if (target === 'windows-win7-x86_64-lite' || (prerelease && target === 'windows-x86_64-msi')) continue;
       throw new Error(`Missing update installer ${filename}`);
     }
     const signatureFilename = `${filename}.sig`;

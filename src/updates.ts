@@ -3,7 +3,7 @@ import { Channel, invoke } from '@tauri-apps/api/core'
 import { errorText } from './connection'
 
 type UpdateInfo = { version: string; supported: boolean }
-type Available = { state: 'available'; version: string; notes: string }
+type Available = { state: 'available'; version: string; notes: string; lightweight?: boolean }
 type CheckResult = { state: 'current' | 'no_manifest' } | Available
 type Download = {
   state: 'downloading'

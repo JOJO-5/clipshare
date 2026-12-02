@@ -71,4 +71,26 @@ if ($win7Build.IndexOf('npm run build') -lt 0 -or $win7Build.IndexOf('npm run bu
     throw 'Win7 workflow must build the frontend before the raw Cargo build.'
 }
 
-Write-Output 'Win7 WebView2 configuration is valid.'
+
+$litePath = Join-Path (Split-Path -Parent $configPath) 'tauri.win7.lite.conf.json'
+$lite = Get-Content -LiteralPath $litePath -Raw | ConvertFrom-Json
+$liteMode = $lite.bundle.windows.webviewInstallMode
+if ($liteMode.type -ne 'skip' -or !$liteMode.PSObject.Properties['path'] -or $null -ne $liteMode.path) {
+    throw 'The lightweight installer must clear the fixed runtime from its bundle config.'
+}
+if ($lite.productName -or $lite.identifier) {
+    throw 'The lightweight installer must inherit the full Win7 product identity.'
+}
+if ($lite.bundle.windows.nsis.installerHooks) {
+    throw 'The lightweight installer must not lock a runtime that it does not replace.'
+}
+$templatePath = Join-Path (Split-Path -Parent $configPath) $lite.bundle.windows.nsis.template
+$template = Get-Content -LiteralPath $templatePath -Raw
+if ($template -notmatch 'MoveFileExW' -or $template -match 'WriteUninstaller|RmDir|taskkill') {
+    throw 'The lightweight installer must replace the executable and preserve the original uninstaller and runtime.'
+}
+if ($win7Build -notlike '*tauri.win7.lite.conf.json*' -or $win7Build -notlike '*ClipShare.Win7.Lite_*') {
+    throw 'The Win7 workflow must produce the lightweight installer alongside the full one.'
+}
+
+Write-Output 'Full and lightweight Win7 WebView2 configurations are valid.'

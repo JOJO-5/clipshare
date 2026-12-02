@@ -129,6 +129,26 @@ jobs:
           New-Item -ItemType Directory -Force -Path $bundleTargetDir | Out-Null
           Copy-Item -LiteralPath "src-tauri\target\${{ matrix.target }}\release\clipshare.exe" -Destination (Join-Path $bundleTargetDir 'clipshare.exe') -Force
           npm run tauri bundle -- --target x86_64-pc-windows-msvc --config src-tauri/tauri.win7.conf.json --features win7-compat --bundles nsis --ci --no-sign
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          $nsisDir = Join-Path $bundleTargetDir 'bundle/nsis'
+          $fullInstaller = @(Get-ChildItem -LiteralPath $nsisDir -File -Filter 'ClipShare Win7_*_x64-setup.exe')
+          if ($fullInstaller.Count -ne 1) {
+            throw 'Expected one full Win7 installer.'
+          }
+          $fullName = $fullInstaller[0].Name
+          $fullBackup = Join-Path $env:RUNNER_TEMP $fullName
+          Move-Item -LiteralPath $fullInstaller[0].FullName -Destination $fullBackup
+
+          Copy-Item -LiteralPath "src-tauri\target\${{ matrix.target }}\release\clipshare.exe" -Destination (Join-Path $bundleTargetDir 'clipshare.exe') -Force
+          npm run tauri bundle -- --target x86_64-pc-windows-msvc --config src-tauri/tauri.win7.conf.json --config src-tauri/tauri.win7.lite.conf.json --features win7-compat --bundles nsis --ci --no-sign
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $liteInstaller = Get-Item -LiteralPath (Join-Path $nsisDir $fullName)
+          if ($liteInstaller.Length -ge (Get-Item -LiteralPath $fullBackup).Length / 2) {
+            throw 'The lightweight installer unexpectedly includes runtime-sized data.'
+          }
+          Rename-Item -LiteralPath $liteInstaller.FullName -NewName $fullName.Replace('ClipShare Win7_', 'ClipShare.Win7.Lite_')
+          Move-Item -LiteralPath $fullBackup -Destination (Join-Path $nsisDir $fullName)
 
       - name: Build (Windows)
         if: matrix.platform == 'windows-latest' && matrix.win7 == false
@@ -264,6 +284,10 @@ jobs:
             exit 1
           fi
           git for-each-ref --format='%(contents:subject)' "refs/tags/$GITHUB_REF_NAME" > update-notes.txt
+          if ! compgen -G 'release-assets/ClipShare.Win7.Lite_*_x64-setup.exe.sig' >/dev/null; then
+            echo 'Missing signed lightweight Win7 installer' >&2
+            exit 1
+          fi
           node scripts/update-manifest.mjs release-assets "$GITHUB_REPOSITORY" "$GITHUB_REF_NAME" update-notes.txt
           find release-assets -maxdepth 1 -type f -printf '%f\n' | sort
 

@@ -7,6 +7,7 @@ const RELEASES: &str = "https://github.com/JOJO-5/clipshare/releases";
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Package {
     Win7Nsis,
+    Win7Lite,
     ModernNsis,
     ModernMsi,
 }
@@ -26,10 +27,19 @@ impl Package {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn preferred(self, reusable_runtime: bool) -> Self {
+        match (self, reusable_runtime) {
+            (Self::Win7Nsis, true) => Self::Win7Lite,
+            _ => self,
+        }
+    }
+
     #[cfg(windows)]
     fn target(self) -> &'static str {
         match self {
             Self::Win7Nsis => "windows-win7-x86_64",
+            Self::Win7Lite => "windows-win7-x86_64-lite",
             Self::ModernNsis => "windows-x86_64-nsis",
             Self::ModernMsi => "windows-x86_64-msi",
         }
@@ -42,6 +52,7 @@ impl Package {
         }
         let filename = match self {
             Self::Win7Nsis => format!("ClipShare.Win7_{version}_x64-setup.exe"),
+            Self::Win7Lite => format!("ClipShare.Win7.Lite_{version}_x64-setup.exe"),
             Self::ModernNsis => format!("ClipShare_{version}_x64-setup.exe"),
             Self::ModernMsi => format!("ClipShare_{version}_x64_en-US.msi"),
         };
@@ -86,7 +97,11 @@ mod windows {
     pub enum UpdateCheck {
         Current,
         NoManifest,
-        Available { version: String, notes: String },
+        Available {
+            version: String,
+            notes: String,
+            lightweight: bool,
+        },
     }
 
     #[derive(Clone, Serialize)]
@@ -114,6 +129,28 @@ mod windows {
         let Some(package) = Package::installed() else {
             return Ok(None);
         };
+        let reusable_runtime = {
+            #[cfg(feature = "win7-compat")]
+            {
+                crate::win7_webview::can_reuse_fixed_runtime()
+            }
+            #[cfg(not(feature = "win7-compat"))]
+            {
+                false
+            }
+        };
+        let preferred = package.preferred(reusable_runtime);
+        match check_package(app, preferred).await {
+            Err(Error::TargetNotFound(target))
+                if preferred == Package::Win7Lite && target == preferred.target() =>
+            {
+                check_package(app, package).await
+            }
+            result => result,
+        }
+    }
+
+    async fn check_package(app: &AppHandle, package: Package) -> Result<Option<Update>, Error> {
         let update = app
             .updater_builder()
             .target(package.target())
@@ -135,6 +172,7 @@ mod windows {
     pub async fn check_for_update(app: AppHandle) -> Result<UpdateCheck, String> {
         match find_update(&app).await {
             Ok(Some(update)) => Ok(UpdateCheck::Available {
+                lightweight: update.target == Package::Win7Lite.target(),
                 version: update.version,
                 notes: update.body.unwrap_or_default(),
             }),
@@ -221,6 +259,20 @@ mod tests {
         assert!(!Package::Win7Nsis.accepts_url("0.1.6", win7));
         assert!(!Package::Win7Nsis.accepts_url("0.1.5-test.1", win7));
         assert!(!Package::Win7Nsis.accepts_url("0.1.5", &win7.replace("github.com", "example.org")));
+    }
+
+    #[test]
+    fn only_win7_with_a_reusable_runtime_prefers_its_lightweight_installer() {
+        let full = "https://github.com/JOJO-5/clipshare/releases/download/v0.1.9/ClipShare.Win7_0.1.9_x64-setup.exe";
+        let lite = "https://github.com/JOJO-5/clipshare/releases/download/v0.1.9/ClipShare.Win7.Lite_0.1.9_x64-setup.exe";
+        let healthy = Package::Win7Nsis.preferred(true);
+        let repair = Package::Win7Nsis.preferred(false);
+        assert!(healthy.accepts_url("0.1.9", lite));
+        assert!(!healthy.accepts_url("0.1.9", full));
+        assert!(repair.accepts_url("0.1.9", full));
+        assert!(!repair.accepts_url("0.1.9", lite));
+        assert_eq!(Package::ModernNsis.preferred(true), Package::ModernNsis);
+        assert_eq!(Package::ModernMsi.preferred(true), Package::ModernMsi);
     }
 
     #[test]

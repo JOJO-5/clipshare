@@ -44,3 +44,14 @@ test('preview manifests are bound to their tag and can omit MSI', t => {
   assert.match(manifest.platforms['windows-x86_64-nsis'].url, /\/v0\.1\.4-updater-test\.1\//);
   assert.ok(!Object.hasOwn(manifest.platforms, 'windows-x86_64-msi'));
 });
+
+test('the lightweight Win7 update has its own signed target and keeps the full fallback', t => {
+  const lite = 'ClipShare.Win7.Lite_0.1.4_x64-setup.exe';
+  const directory = fixture(t, [...files, lite]);
+  const { platforms } = buildManifest(directory, 'JOJO-5/clipshare', 'v0.1.4');
+  assert.equal(platforms['windows-win7-x86_64'].url, 'https://github.com/JOJO-5/clipshare/releases/download/v0.1.4/' + files[0]);
+  assert.equal(platforms['windows-win7-x86_64-lite'].url, 'https://github.com/JOJO-5/clipshare/releases/download/v0.1.4/' + lite);
+  assert.equal(Buffer.from(platforms['windows-win7-x86_64-lite'].signature, 'base64').toString(), 'signature-3');
+  rmSync(join(directory, lite + '.sig'));
+  assert.throws(() => buildManifest(directory, 'JOJO-5/clipshare', 'v0.1.4'), /Missing signature.*Lite/);
+});

@@ -43,15 +43,10 @@ body { overflow: hidden; }
 }
 .app-brand h1 { font-size: 22px; line-height: 1; letter-spacing: -.8px; font-weight: 750; }
 .brand-mark {
-  display: grid;
-  place-items: center;
+  display: block;
   flex: none;
   width: 34px;
   height: 34px;
-  border-radius: 10px;
-  color: #fff;
-  background: var(--accent);
-  font-size: 19px;
 }
 .header-status { justify-self: end; }
 .connection-status {
@@ -441,7 +436,7 @@ button:focus-visible, summary:focus-visible, [role="tab"]:focus-visible {
 @media (max-width: 719px) {
   .app-header { grid-template-columns: minmax(0, 1fr) auto; gap: 7px 8px; padding: 9px 16px; }
   .app-brand h1 { font-size: 20px; }
-  .brand-mark { width: 28px; height: 28px; font-size: 16px; }
+  .brand-mark { width: 28px; height: 28px; }
   .header-status { grid-column: 2; grid-row: 1; }
   .app-header .ant-tabs-nav { grid-row: 2; grid-column: 1 / -1; }
   .app-header .ant-tabs-nav-list { width: 100%; }

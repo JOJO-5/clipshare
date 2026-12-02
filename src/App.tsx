@@ -13,6 +13,7 @@ import { UpdatePanel } from './components/UpdatePanel'
 import { errorText, type Config, type ConnectionSnapshot } from './connection'
 import { useUpdates } from './updates'
 import { usePush } from './push'
+import brandIcon from '../src-tauri/icons/64x64.png'
 
 interface WeChatMessage {
   id: string
@@ -370,7 +371,7 @@ function App() {
           renderTabBar={(props, TabBar) => (
             <header className="app-header">
               <div className="app-brand">
-                <span className="brand-mark" aria-hidden="true"><SwapOutlined /></span>
+                <img className="brand-mark" src={brandIcon} alt="" />
                 <h1>ClipShare</h1>
               </div>
               <TabBar {...props} />

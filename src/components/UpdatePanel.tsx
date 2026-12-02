@@ -29,7 +29,7 @@ export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates
     if (!available) return
     if (await modal.confirm({
       title: '更新到 ' + available.version,
-      content: '下载并校验完成后，ClipShare 会退出并启动安装程序。同步会暂时中断。',
+      content: (available.lightweight ? '轻量更新将沿用已有的 WebView2。' : '') + '下载并校验完成后，ClipShare 会退出并启动安装程序。同步会暂时中断。',
       okText: '下载并更新',
       cancelText: '取消',
     })) await install(available)
@@ -50,6 +50,7 @@ export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates
       {available && (
         <div className="update-release">
           <strong role="status">发现新版 {available.version}</strong>
+          {available.lightweight && <p className="hint">轻量更新 · 复用本机 WebView2 运行时</p>}
           {available.notes && <p className="update-notes">{available.notes}</p>}
         </div>
       )}

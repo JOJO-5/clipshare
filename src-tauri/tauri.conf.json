@@ -39,6 +39,9 @@
     "windows": {
       "webviewInstallMode": {
         "type": "embedBootstrapper"
+      },
+      "nsis": {
+        "installerIcon": "./icons/icon.ico"
       }
     },
     "targets": "all",
