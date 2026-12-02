@@ -8,6 +8,7 @@ interface Props {
 function statusText(connection: ConnectionSnapshot | null, error: boolean) {
   if (error) return '状态读取失败'
   if (!connection) return '读取连接状态…'
+  if (connection.endpoint?.role === 'sender') return '手动发送'
   if (connection.status === 'disconnected') return '已断开'
   if (connection.endpoint?.role === 'receiver') {
     return connection.status === 'connected' ? `接收中 · ${connection.peer_count} 台设备` : '等待发送设备'

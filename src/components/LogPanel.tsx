@@ -11,6 +11,7 @@ export interface LogEntry {
   content: string
   size: number
   source?: string
+  destination?: string
   copy_id?: number
   oldest_copy_id?: number
 }
@@ -126,6 +127,7 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
                         {actions[entry.type] ?? '记录'}{kinds[entry.dataType] ? ' · ' + kinds[entry.dataType] : ''}
                       </span>
                       {entry.source && <span className="log-source">来自 {entry.source}</span>}
+                      {entry.destination && <span className="log-source">发往 {entry.destination}</span>}
                     </div>
                     <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
                   </div>

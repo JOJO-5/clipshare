@@ -17,6 +17,8 @@ pub struct LogEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source: Option<IpAddr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub copy_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_copy_id: Option<u64>,
@@ -31,6 +33,7 @@ impl LogEntry {
             content: content.to_string(),
             size,
             source: None,
+            destination: None,
             copy_id: None,
             oldest_copy_id: None,
         }
@@ -44,6 +47,7 @@ impl LogEntry {
             content: content.to_string(),
             size,
             source: None,
+            destination: None,
             copy_id: None,
             oldest_copy_id: None,
         }
@@ -57,6 +61,7 @@ impl LogEntry {
             content: content.to_string(),
             size: 0,
             source: None,
+            destination: None,
             copy_id: None,
             oldest_copy_id: None,
         }
@@ -70,6 +75,7 @@ impl LogEntry {
             content: content.to_string(),
             size: 0,
             source: None,
+            destination: None,
             copy_id: None,
             oldest_copy_id: None,
         }

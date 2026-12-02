@@ -14,6 +14,7 @@ use tauri::{command, Emitter, Manager, State};
 
 mod received;
 use received::{IncomingClipboard, ReceiveHistory};
+pub(crate) mod manual;
 
 fn load_pending_wechat_messages() -> Vec<WeChatMessage> {
     let paths = [
@@ -109,6 +110,7 @@ pub struct AppState {
     pub clipboard_listener: Mutex<Option<ClipboardListener>>,
     pub clipboard_suppression: Arc<ClipboardSuppression>,
     receive_history: Arc<Mutex<ReceiveHistory>>,
+    manual_send: manual::ManualSendState,
     pub minimize_to_tray: AtomicBool,
     pub wechat_monitor: Mutex<Option<WeChatMonitor>>,
     pub wechat_tracker: Arc<Mutex<MessageTracker>>,
@@ -122,6 +124,7 @@ impl Default for AppState {
             clipboard_listener: Mutex::new(None),
             clipboard_suppression: Arc::new(ClipboardSuppression::new()),
             receive_history: Arc::new(Mutex::new(ReceiveHistory::default())),
+            manual_send: manual::ManualSendState::default(),
             minimize_to_tray: AtomicBool::new(AppConfig::load().minimize_to_tray),
             wechat_monitor: Mutex::new(None),
             wechat_tracker: Arc::new(Mutex::new(MessageTracker::with_pending(
@@ -160,6 +163,7 @@ pub fn save_preferences(
     config.target_ip = saved.target_ip;
     config.target_port = saved.target_port;
     config.max_file_size = saved.max_file_size;
+    config.send_targets = saved.send_targets;
     save_config(config.clone(), window, state)?;
     Ok(config)
 }
@@ -228,6 +232,7 @@ pub fn start_server(
     window: tauri::Window,
     state: State<AppState>,
 ) -> Result<(), String> {
+    let _operation = state.manual_send.try_operation()?;
     let mut config = AppConfig::load();
     config.remember_server_connection(port)?;
     config.save()?;
@@ -237,6 +242,7 @@ pub fn start_server(
 
 #[command]
 pub fn start_receiver(port: u16, window: tauri::Window, state: State<AppState>) -> Result<(), String> {
+    let _operation = state.manual_send.try_operation()?;
     let mut config = AppConfig::load();
     config.remember_receiver_connection(port)?;
     config.save()?;
@@ -273,6 +279,7 @@ pub fn connect_to_server(
     window: tauri::Window,
     state: State<AppState>,
 ) -> Result<(), String> {
+    let _operation = state.manual_send.try_operation()?;
     let mut config = AppConfig::load();
     config.remember_client_connection(&ip, port)?;
     config.save()?;
@@ -311,6 +318,10 @@ pub fn restore_saved_connection(
     match config.startup_connection()? {
         StartupConnection::Server { port } => start_listening_with_state(port, false, app_handle, state),
         StartupConnection::Receiver { port } => start_listening_with_state(port, true, app_handle, state),
+        StartupConnection::Sender => {
+            state.network.lock().unwrap().enter_manual_sender();
+            Ok(())
+        }
         StartupConnection::Client { ip, port } => {
             connect_to_server_with_state(&ip, port, app_handle, state)
         }
@@ -341,8 +352,10 @@ fn install_network_status_logger(
 }
 
 #[command]
-pub fn disconnect(state: State<AppState>) {
+pub fn disconnect(state: State<AppState>) -> Result<(), String> {
+    let _operation = state.manual_send.try_operation()?;
     state.network.lock().unwrap().disconnect();
+    Ok(())
 }
 
 #[command]
@@ -429,7 +442,7 @@ fn start_wechat_monitor_with_config(
                 .lock()
                 .map_err(|_| "Network state is unavailable".to_string())
                 .and_then(|net| {
-                    if net.is_receive_only() {
+                    if net.suppress_automatic_sends() {
                         return Ok(false);
                     }
                     if net.get_status() != ConnectionStatus::Connected {
@@ -571,7 +584,7 @@ pub fn start_clipboard_monitor(
                 .lock()
                 .map_err(|_| "Network state is unavailable".to_string())
                 .and_then(|net| {
-                    if net.is_receive_only() {
+                    if net.suppress_automatic_sends() {
                         return Ok(false);
                     }
                     send_clipboard_content(&net, content).map(|()| true)
@@ -583,7 +596,7 @@ pub fn start_clipboard_monitor(
                 logs.lock().unwrap().push(entry.clone());
                 let _ = window_clone.app_handle().emit("clipboard-changed", &entry);
             }
-            result.map(|_| ())
+            result
         },
         move |diagnostic| {
             let entry = LogEntry::info("clipboard-monitor", &diagnostic);

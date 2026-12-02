@@ -11,9 +11,10 @@ use crate::protocol::*;
 use serde::Serialize;
 
 mod receiver;
+pub(crate) mod manual;
 use receiver::{ReceiveBudget, ReceiverGroup};
 
-const MAX_MESSAGE_SIZE: usize = 100 * 1024 * 1024;
+pub(crate) const MAX_MESSAGE_SIZE: usize = 100 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(not(test))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -48,13 +49,14 @@ pub enum ConnectionEndpoint {
     Server { port: u16 },
     Client { address: String },
     Receiver { port: u16 },
+    Sender,
 }
 
 impl ConnectionEndpoint {
     fn listen_port(&self) -> Option<u16> {
         match self {
             Self::Server { port } | Self::Receiver { port } => Some(*port),
-            Self::Client { .. } => None,
+            Self::Client { .. } | Self::Sender => None,
         }
     }
 }
@@ -175,11 +177,28 @@ impl NetworkManager {
         self.status.lock().unwrap().clone()
     }
 
-    pub fn is_receive_only(&self) -> bool {
+    pub fn suppress_automatic_sends(&self) -> bool {
         matches!(
             self.status.lock().unwrap().endpoint,
-            Some(ConnectionEndpoint::Receiver { .. })
+            Some(ConnectionEndpoint::Receiver { .. } | ConnectionEndpoint::Sender)
         )
+    }
+
+    pub fn manual_sender_ready(&self) -> bool {
+        matches!(self.status.lock().unwrap().endpoint, Some(ConnectionEndpoint::Sender))
+    }
+
+    pub fn enter_manual_sender(&self) {
+        self.disconnect();
+        let session_id = self.replace_session(Some(ConnectionEndpoint::Sender));
+        Self::transition_status(
+            &self.status,
+            &self.status_handler,
+            session_id,
+            ConnectionStatus::Disconnected,
+            "manual sender ready",
+            None,
+        );
     }
 
     pub fn set_status_handler<F>(&self, handler: F)
@@ -859,8 +878,8 @@ impl NetworkManager {
     }
 
     fn send_frame(&self, msg_type: u8, data: &[u8], sequence: u16) -> Result<(), String> {
-        if self.is_receive_only() {
-            return Err("Receive-only mode does not send clipboard content".to_string());
+        if self.suppress_automatic_sends() {
+            return Err("This connection mode does not automatically send clipboard content".to_string());
         }
         if data.len() > MAX_MESSAGE_SIZE {
             return Err("Message exceeds the 100 MB transfer limit".to_string());
@@ -869,12 +888,7 @@ impl NetworkManager {
         let result = {
             let mut sender = self.sender.lock().unwrap();
             if let Some(ref mut stream) = *sender {
-                let header = MessageHeader::new(msg_type, data.len() as u32, sequence);
-                stream
-                    .write_all(&header.to_bytes())
-                    .and_then(|_| stream.write_all(data))
-                    .and_then(|_| stream.flush())
-                    .map_err(|error| error.to_string())
+                Self::write_data_frame(stream, msg_type, data, sequence).map_err(|error| error.to_string())
             } else {
                 Err("Not connected".to_string())
             }
@@ -893,6 +907,18 @@ impl NetworkManager {
             );
         }
         result
+    }
+
+    fn write_data_frame(
+        stream: &mut TcpStream,
+        msg_type: u8,
+        data: &[u8],
+        sequence: u16,
+    ) -> std::io::Result<()> {
+        let header = MessageHeader::new(msg_type, data.len() as u32, sequence);
+        stream.write_all(&header.to_bytes())?;
+        stream.write_all(data)?;
+        stream.flush()
     }
 
     pub fn send(&self, msg_type: u8, data: &[u8], sequence: u16) -> Result<(), String> {
@@ -1179,6 +1205,77 @@ mod tests {
         manager.start_server(port, |_, _| {}).unwrap();
         assert_eq!(manager.connection_snapshot().endpoint, Some(ConnectionEndpoint::Server { port }));
         manager.disconnect();
+    }
+
+    #[test]
+    fn manual_delivery_reports_independent_targets_and_resumes_unconfirmed_files() {
+        use super::manual::{send_frames, DeliveryState, SendFrame};
+        use crate::config::SendTarget;
+
+        let first = NetworkManager::new();
+        let second = NetworkManager::new();
+        let first_port = available_port();
+        let (first_tx, first_rx) = mpsc::channel();
+        let (second_tx, second_rx) = mpsc::channel();
+        first.start_receiver(first_port, move |data, _, _| {
+            first_tx.send(data).unwrap();
+        }).unwrap();
+        let second_port = available_port();
+        let reject_once = AtomicBool::new(true);
+        second.start_receiver(second_port, move |data, _, _| {
+            if data == b"second item" && reject_once.swap(false, Ordering::SeqCst) {
+                return Err("clipboard busy".into());
+            }
+            second_tx.send(data).unwrap();
+            Ok(())
+        }).unwrap();
+
+        let target = |port| SendTarget { ip: "127.0.0.1".into(), port };
+        let payload = [
+            SendFrame { kind: TYPE_TEXT, data: b"first item".to_vec() },
+            SendFrame { kind: TYPE_TEXT, data: b"second item".to_vec() },
+        ];
+        let (ok, partial, offline) = thread::scope(|scope| {
+            let a = scope.spawn(|| send_frames(target(first_port), &payload, 0));
+            let b = scope.spawn(|| send_frames(target(second_port), &payload, 0));
+            let c = scope.spawn(|| send_frames(target(available_port()), &payload, 0));
+            (a.join().unwrap(), b.join().unwrap(), c.join().unwrap())
+        });
+        assert_eq!(ok.state, DeliveryState::Sent);
+        assert_eq!(partial.state, DeliveryState::Failed);
+        assert_eq!(partial.acknowledged, 1);
+        assert_eq!(offline.state, DeliveryState::Offline);
+        for expected in [b"first item".as_slice(), b"second item".as_slice()] {
+            assert_eq!(first_rx.recv_timeout(Duration::from_secs(1)).unwrap(), expected);
+        }
+        assert_eq!(second_rx.recv_timeout(Duration::from_secs(1)).unwrap(), b"first item");
+        let retry = send_frames(partial.target, &payload, partial.acknowledged);
+        assert_eq!(retry.state, DeliveryState::Sent);
+        assert_eq!(second_rx.recv_timeout(Duration::from_secs(1)).unwrap(), b"second item");
+        assert!(second_rx.try_recv().is_err());
+        first.disconnect();
+        second.disconnect();
+    }
+
+    #[test]
+    fn entering_manual_send_closes_an_existing_automatic_pair() {
+        let receiver = NetworkManager::new();
+        let sender = NetworkManager::new();
+        let (tx, rx) = mpsc::channel();
+        let port = available_port();
+        receiver.start_receiver(port, move |data, _, _| {
+            tx.send(data).unwrap();
+        }).unwrap();
+        sender.connect_to_server("127.0.0.1", port, |_, _| {}).unwrap();
+        wait_for_connected(&[&sender, &receiver]);
+
+        sender.enter_manual_sender();
+        assert!(sender.manual_sender_ready());
+        assert!(sender.suppress_automatic_sends());
+        assert!(sender.send_text("ordinary clipboard change").is_err());
+        wait_for_peer_count(&receiver, 0);
+        assert!(rx.try_recv().is_err());
+        receiver.disconnect();
     }
 
     #[test]

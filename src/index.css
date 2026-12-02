@@ -101,13 +101,13 @@ body { overflow: hidden; }
   padding: 24px;
 }
 
-.connection-panel { display: flex; flex-direction: column; gap: 22px; }
+.connection-panel { display: flex; flex-direction: column; gap: 18px; }
 .connection-hero {
   position: relative;
   isolation: isolate;
   display: flex;
   align-items: center;
-  min-height: 210px;
+  min-height: 196px;
   padding: 28px;
   overflow: hidden;
   border-radius: 18px;
@@ -142,12 +142,12 @@ body { overflow: hidden; }
 .role-field { min-width: 0; margin: 0; padding: 0; border: 0; }
 .role-field legend, .address-heading { padding: 0; color: var(--ink); font-size: 14px; font-weight: 700; }
 .role-field legend { margin-bottom: 9px; }
-.role-switch { display: flex; flex-direction: column; gap: 5px; }
+.role-switch { display: flex; flex-direction: column; gap: 4px; }
 .role-switch .ant-radio-button-wrapper {
   display: flex;
   align-items: center;
   gap: 9px;
-  min-height: 38px;
+  min-height: 35px;
   height: auto;
   padding: 5px 10px;
   border: 1px solid transparent;
@@ -207,6 +207,37 @@ body { overflow: hidden; }
 .last-transfer { color: var(--muted); font-size: 12px; }
 .connection-buttons { margin-left: auto; display: flex; flex-wrap: wrap; gap: 8px; }
 .connection-buttons .ant-btn { min-height: 38px; font-weight: 600; }
+
+.manual-send-panel { display: grid; gap: 8px; min-width: 0; }
+.manual-send-panel h3 { margin: 0; color: var(--ink); font-size: 14px; line-height: 1.4; }
+.send-address-form { display: flex; align-items: center; gap: 8px; }
+.send-address-form .ant-input { min-width: 0; }
+.send-targets {
+  max-height: 164px;
+  overflow-y: auto;
+  padding: 0;
+  margin: 0;
+  list-style: none;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+}
+.send-target {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 4px 8px;
+  padding: 7px 4px;
+  border-bottom: 1px solid var(--line);
+}
+.send-target-address { font-family: var(--mono); font-size: 14px; overflow-wrap: anywhere; }
+.send-target-actions, .send-actions { display: flex; align-items: center; gap: 6px; }
+.send-status { display: inline-block; padding: 2px 6px; border-radius: 6px; color: var(--muted); background: var(--tint); font-size: 12px; }
+.send-status[data-state="sent"] { color: #185c45; background: #e2f4ec; }
+.send-status[data-state="offline"] { color: #6b470b; background: #fff3db; }
+.send-status[data-state="failed"] { color: var(--danger); background: #fae9ee; }
+.send-target-detail { grid-column: 1 / -1; padding-inline-start: 24px; }
+.send-actions { justify-content: space-between; min-width: 0; }
+.send-actions .ant-btn { flex: none; }
 .action-error { color: var(--danger); font-size: 13px; overflow-wrap: anywhere; }
 .ant-btn:not(.ant-btn-loading):active { transform: translateY(1px); }
 
@@ -299,6 +330,14 @@ button:focus-visible, summary:focus-visible, [role="tab"]:focus-visible {
   .connection-setup { gap: 8px; }
   .role-switch .ant-radio-button-wrapper { min-height: 30px; }
   .connection-actions { padding-top: 7px; }
+  .connection-panel[data-role="sender"] .connection-hero { display: none; }
+  .send-targets { max-height: 118px; }
+  .send-target { padding-block: 5px; }
+}
+
+@media (max-width: 520px) {
+  .role-switch .ant-radio-button-wrapper .anticon { display: none; }
+  .role-switch .ant-radio-button-wrapper { min-width: 0; }
 }
 
 @media (prefers-reduced-motion: reduce) {

@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from 'react'
 import { Button, Input, InputNumber, Modal, Radio, Select, type InputRef } from 'antd'
-import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined, TeamOutlined } from '@ant-design/icons'
+import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined, SendOutlined, TeamOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
 import { DEFAULT_PORT, errorText, parseAddress, type Config, type ConnectionRole, type ConnectionSnapshot } from '../connection'
 import transferArt from '../assets/lan-transfer.webp'
+import { ManualSendPanel } from './ManualSendPanel'
 
 interface Props {
   config: Config
@@ -22,7 +23,7 @@ function connectionError(error: unknown) {
 
 export function ConfigPanel({ config, connection, lastTransfer, onConnectionChange }: Props) {
   const [role, setRole] = useState<ConnectionRole>(
-    config.role === 'client' || config.role === 'receiver' ? config.role : 'server',
+    config.role === 'client' || config.role === 'receiver' || config.role === 'sender' ? config.role : 'server',
   )
   const [address, setAddress] = useState(config.target_ip ? config.target_ip + ':' + config.target_port : '')
   const [port, setPort] = useState<number | null>(config.port)
@@ -41,16 +42,18 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
   }, [])
 
   const active = connection !== null && connection.status !== 'disconnected'
+  const manualReady = connection?.endpoint?.role === 'sender'
   const endpoint = active ? connection.endpoint : null
   const parsedAddress = parseAddress(address)
   const target = parsedAddress ? parsedAddress.ip + ':' + parsedAddress.port : null
-  const sameEndpoint = endpoint !== null && (
-    endpoint.role === 'client' ? role === 'client' && endpoint.address === target : endpoint.role === role && endpoint.port === port
-  )
+  const listener = endpoint?.role === 'server' || endpoint?.role === 'receiver' ? endpoint : null
+  const sameEndpoint = endpoint?.role === 'client' ? role === 'client' && endpoint.address === target
+    : listener?.role === role && listener.port === port
   const ip = addresses?.includes(selectedIp) ? selectedIp : addresses?.[0]
-  const addressPort = endpoint && endpoint.role === role && endpoint.role !== 'client' ? endpoint.port : port
+  const addressPort = listener?.role === role ? listener.port : port
   const localAddress = ip && addressPort ? ip + ':' + addressPort : ''
-  const runtimeError = !error && role !== 'client' && connection?.status === 'disconnected'
+  const listens = role === 'server' || role === 'receiver'
+  const runtimeError = !error && listens && connection?.status === 'disconnected'
     && connection.reason === 'server bind failed'
 
   const copyAddress = async () => {
@@ -83,7 +86,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
       addressInput.current?.focus()
       return
     }
-    if (role !== 'client' && (port === null || !Number.isInteger(port) || port < 1 || port > 65535)) {
+    if (listens && (port === null || !Number.isInteger(port) || port < 1 || port > 65535)) {
       setError('请输入 1–65535 之间的监听端口。')
       return
     }
@@ -93,13 +96,15 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
       if (connection?.status === 'connected') {
         const confirmed = await modal.confirm({
           title: '切换连接',
-          content: '当前同步将中断，随后使用新的连接设置。',
+          content: role === 'sender' ? '切换后会断开当前连接。你可以在多设备发送里选择接收设备。' : '当前同步将中断，随后使用新的连接设置。',
           okText: '切换连接',
           cancelText: '取消',
         })
         if (!confirmed) return
       }
-      if (role !== 'client') {
+      if (role === 'sender') {
+        await invoke('enter_manual_sender')
+      } else if (listens) {
         await invoke(role === 'receiver' ? 'start_receiver' : 'start_server', { port })
       } else if (parsedAddress) {
         await invoke('connect_to_server', parsedAddress)
@@ -121,7 +126,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
         : active ? '切换到等待' : '开始等待'
 
   return (
-    <section className="connection-panel">
+    <section className="connection-panel" data-role={role}>
       {modalContext}
       <div className="connection-hero">
         <img src={transferArt} className="transfer-art" alt="" />
@@ -143,10 +148,22 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
             <Radio.Button value="server"><DesktopOutlined aria-hidden="true" /> 等待另一台连接</Radio.Button>
             <Radio.Button value="client"><LoginOutlined aria-hidden="true" /> 连接另一台</Radio.Button>
             <Radio.Button value="receiver"><TeamOutlined aria-hidden="true" /> 多设备接收</Radio.Button>
+            <Radio.Button value="sender"><SendOutlined aria-hidden="true" /> 多设备发送</Radio.Button>
           </Radio.Group>
         </fieldset>
 
-        {role !== 'client' ? (
+        <div hidden={role !== 'sender'}>
+          <ManualSendPanel
+            initialTargets={config.send_targets ?? []}
+            ready={manualReady}
+            connectionAvailable={connection !== null}
+            busy={busy}
+            onBusyChange={setBusy}
+            onActivate={() => void connect()}
+          />
+        </div>
+
+        {listens ? (
           <div className="address-card">
             <div className="address-heading">本机连接地址</div>
             <div className="address-row">
@@ -198,7 +215,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
               />
             </details>
           </div>
-        ) : (
+        ) : role === 'client' ? (
           <div className="address-card">
             <label className="address-heading" htmlFor="target-address">另一台设备的地址</label>
             <Input
@@ -218,14 +235,14 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
             />
             <p id="address-hint" className="hint">粘贴对方的连接地址。只输入 IP 时使用端口 {DEFAULT_PORT}。</p>
           </div>
-        )}
+        ) : null}
       </div>
 
       {(error || runtimeError) && (
         <p id="connection-error" role="alert" className="action-error">{error || '监听端口暂时无法使用。请检查端口后重试。'}</p>
       )}
 
-      <div className="connection-actions">
+      {role !== 'sender' && <div className="connection-actions">
         <div className="connection-facts">
           {connection?.status === 'connected' && (connection.peer || endpoint?.role === 'client') && (
             <span>对端 <strong>{connection.peer ?? (endpoint?.role === 'client' && endpoint.address)}</strong></span>
@@ -243,7 +260,7 @@ export function ConfigPanel({ config, connection, lastTransfer, onConnectionChan
             </Button>
           )}
         </div>
-      </div>
+      </div>}
     </section>
   )
 }

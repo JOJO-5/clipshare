@@ -80,7 +80,7 @@ function latestClipboardTransfer(logs: LogEntry[], receiving: boolean) {
 }
 
 function logKey(entry: LogEntry) {
-  return JSON.stringify([entry.time, entry.type, entry.content, entry.source, entry.copy_id])
+  return JSON.stringify([entry.time, entry.type, entry.content, entry.source, entry.destination, entry.copy_id])
 }
 
 function App() {

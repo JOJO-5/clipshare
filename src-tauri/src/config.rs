@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::net::IpAddr;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -28,6 +29,46 @@ pub struct AppConfig {
     pub minimize_to_tray: bool,
     #[serde(default)]
     pub autostart: bool,
+    #[serde(default)]
+    pub send_targets: Vec<SendTarget>,
+}
+
+pub const MAX_SEND_TARGETS: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SendTarget {
+    pub ip: String,
+    pub port: u16,
+}
+
+impl std::fmt::Display for SendTarget {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.ip.contains(':') {
+            write!(formatter, "[{}]:{}", self.ip, self.port)
+        } else {
+            write!(formatter, "{}:{}", self.ip, self.port)
+        }
+    }
+}
+
+impl SendTarget {
+    pub fn normalized(mut self) -> Result<Self, String> {
+        let value = self.ip.trim();
+        let host = value.strip_prefix('[').and_then(|inner| inner.strip_suffix(']')).unwrap_or(value);
+        if self.port == 0 || host.is_empty() || host.len() > 253 {
+            return Err("请输入有效的设备地址和端口。".into());
+        }
+        self.ip = if let Ok(address) = host.parse::<IpAddr>() {
+            address.to_string()
+        } else if host.bytes().any(|byte| byte.is_ascii_alphabetic())
+            && host.bytes().all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
+        {
+            host.trim_end_matches('.').to_ascii_lowercase()
+        } else {
+            return Err("请输入有效的设备 IP 或主机名。".into());
+        };
+        Ok(self)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,6 +76,7 @@ pub enum StartupConnection {
     Server { port: u16 },
     Receiver { port: u16 },
     Client { ip: String, port: u16 },
+    Sender,
 }
 
 fn default_role() -> String {
@@ -71,6 +113,7 @@ impl Default for AppConfig {
             wechat_session_filter: String::new(),
             minimize_to_tray: true,
             autostart: false,
+            send_targets: Vec::new(),
         }
     }
 }
@@ -111,6 +154,7 @@ impl AppConfig {
             "server" => Err("Saved server port is invalid".to_string()),
             "receiver" if self.port > 0 => Ok(StartupConnection::Receiver { port: self.port }),
             "receiver" => Err("Saved receiver port is invalid".to_string()),
+            "sender" => Ok(StartupConnection::Sender),
             "client" => {
                 let ip = self.target_ip.trim();
                 if ip.is_empty() {

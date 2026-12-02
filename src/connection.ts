@@ -1,5 +1,6 @@
 export const DEFAULT_PORT = 9527
-export type ConnectionRole = 'server' | 'client' | 'receiver'
+export type ConnectionRole = 'server' | 'client' | 'receiver' | 'sender'
+export type SendTarget = { ip: string; port: number }
 
 export interface Config {
   role: string
@@ -14,11 +15,15 @@ export interface Config {
   wechat_session_filter: string
   minimize_to_tray: boolean
   autostart: boolean
+  send_targets?: SendTarget[]
 }
 
 export type ConnectionSnapshot = {
   status: 'disconnected' | 'connecting' | 'connected'
-  endpoint: { role: 'server' | 'receiver'; port: number } | { role: 'client'; address: string } | null
+  endpoint: { role: 'server' | 'receiver'; port: number }
+    | { role: 'client'; address: string }
+    | { role: 'sender' }
+    | null
   peer: string | null
   peer_count: number
   reason: string

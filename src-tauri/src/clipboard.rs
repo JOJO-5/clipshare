@@ -157,6 +157,48 @@ impl ClipboardContent {
     }
 }
 
+pub fn read_current_clipboard() -> Result<ClipboardContent, String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::System::DataExchange::GetClipboardSequenceNumber;
+
+        let sequence = unsafe { GetClipboardSequenceNumber() };
+        let result = read_clipboard_formats();
+        if unsafe { GetClipboardSequenceNumber() } != sequence {
+            return Err("读取时剪贴板发生变化，请重新发送。".into());
+        }
+        result
+    }
+    #[cfg(not(windows))]
+    read_clipboard_formats()
+}
+
+fn read_clipboard_formats() -> Result<ClipboardContent, String> {
+    #[cfg(windows)]
+    if let Ok(paths) = clipboard_win::get_clipboard::<Vec<String>, _>(clipboard_win::formats::FileList) {
+        if !paths.is_empty() {
+            return Ok(ClipboardContent::Files(paths));
+        }
+    }
+
+    let mut clipboard = arboard::Clipboard::new().map_err(|_| "暂时无法打开剪贴板，请重试。")?;
+    if let Ok(image) = clipboard.get_image() {
+        if !image.bytes.is_empty() {
+            return Ok(ClipboardContent::Image {
+                width: image.width,
+                height: image.height,
+                bytes: image.bytes.into_owned(),
+            });
+        }
+    }
+    if let Ok(text) = clipboard.get_text() {
+        if !text.is_empty() {
+            return Ok(ClipboardContent::Text(text));
+        }
+    }
+    Err("剪贴板中没有可发送的文本、图片或文件。".into())
+}
+
 pub fn set_text(text: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
@@ -217,7 +259,7 @@ impl ClipboardListener {
 
     pub fn start<F, D>(&self, suppression: ClipboardSuppression, on_change: F, on_diagnostic: D)
     where
-        F: Fn(ClipboardContent) -> Result<(), String> + Send + 'static,
+        F: Fn(ClipboardContent) -> Result<bool, String> + Send + 'static,
         D: Fn(String) + Send + 'static,
     {
         use clipboard_win::{
@@ -272,11 +314,10 @@ impl ClipboardListener {
                                 content.summary()
                             ));
                             match on_change(content) {
-                                Ok(()) => {
+                                Ok(sent) => {
                                     last_text = text;
-                                    on_diagnostic(
-                                        "clipboard-send type=text status=sent".to_string(),
-                                    );
+                                    let status = if sent { "sent" } else { "skipped" };
+                                    on_diagnostic(format!("clipboard-send type=text status={status}"));
                                 }
                                 Err(error) => on_diagnostic(format!(
                                     "clipboard-send type=text status=failed error={error}"
@@ -308,11 +349,10 @@ impl ClipboardListener {
                                 content.summary()
                             ));
                             match on_change(content) {
-                                Ok(()) => {
+                                Ok(sent) => {
                                     last_files = files;
-                                    on_diagnostic(
-                                        "clipboard-send type=file status=sent".to_string(),
-                                    );
+                                    let status = if sent { "sent" } else { "skipped" };
+                                    on_diagnostic(format!("clipboard-send type=file status={status}"));
                                 }
                                 Err(error) => on_diagnostic(format!(
                                     "clipboard-send type=file status=failed error={error}"
@@ -353,11 +393,10 @@ impl ClipboardListener {
                                     content.size()
                                 ));
                                 match on_change(content) {
-                                    Ok(()) => {
+                                    Ok(sent) => {
                                         last_image = bytes;
-                                        on_diagnostic(
-                                            "clipboard-send type=image status=sent".to_string(),
-                                        );
+                                        let status = if sent { "sent" } else { "skipped" };
+                                        on_diagnostic(format!("clipboard-send type=image status={status}"));
                                     }
                                     Err(error) => on_diagnostic(format!(
                                         "clipboard-send type=image status=failed error={error}"
@@ -382,7 +421,7 @@ impl ClipboardListener {
     }
     pub fn start<F, D>(&self, _suppression: ClipboardSuppression, _on_change: F, _on_diagnostic: D)
     where
-        F: Fn(ClipboardContent) -> Result<(), String> + Send + 'static,
+        F: Fn(ClipboardContent) -> Result<bool, String> + Send + 'static,
         D: Fn(String) + Send + 'static,
     {
     }
