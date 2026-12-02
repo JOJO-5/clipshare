@@ -382,7 +382,7 @@ function App() {
               label: (
                 <>
                   设置
-                  {updates.status.state === 'available' && <span className="update-indicator">有新版</span>}
+                  {updates.available && <span className="update-indicator">有新版</span>}
                 </>
               ),
               icon: <SettingOutlined aria-hidden="true" />,

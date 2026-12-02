@@ -11,15 +11,19 @@ type Download = {
   total: number | null
 }
 type Progress = Download | { state: 'verifying' | 'installing' }
-type UpdateState = CheckResult | Progress | { state: 'idle' | 'checking' } | { state: 'error'; message: string }
+type UpdateState = CheckResult | Progress
+  | { state: 'idle' | 'checking' | 'preparing' }
+  | { state: 'error'; message: string; update?: Available }
 
 export function useUpdates() {
   const [info, setInfo] = useState<UpdateInfo | null>(null)
   const [status, setStatus] = useState<UpdateState>({ state: 'idle' })
   const busy = useRef(false)
+  const checked = useRef(false)
 
   const check = useCallback(async () => {
     if (busy.current) return
+    checked.current = true
     busy.current = true
     setStatus({ state: 'checking' })
     try {
@@ -31,16 +35,16 @@ export function useUpdates() {
     }
   }, [])
 
-  const install = async (version: string) => {
+  const install = async (update: Available) => {
     if (busy.current) return
     busy.current = true
-    setStatus({ state: 'downloading', downloaded: 0, total: null })
+    setStatus({ state: 'preparing' })
     const progress = new Channel<Progress>()
     progress.onmessage = event => setStatus(event)
     try {
-      await invoke('install_app_update', { version, progress })
+      await invoke('install_app_update', { version: update.version, progress })
     } catch (error) {
-      setStatus({ state: 'error', message: '更新失败。' + errorText(error) })
+      setStatus({ state: 'error', message: errorText(error), update })
     } finally {
       busy.current = false
     }
@@ -58,7 +62,9 @@ export function useUpdates() {
 
   useEffect(() => {
     if (!info?.supported) return
-    const startup = window.setTimeout(() => void check(), 2_000)
+    const startup = window.setTimeout(() => {
+      if (!checked.current) void check()
+    }, 2_000)
     const periodic = window.setInterval(() => void check(), 6 * 60 * 60 * 1_000)
     return () => {
       window.clearTimeout(startup)
@@ -66,5 +72,7 @@ export function useUpdates() {
     }
   }, [check, info?.supported])
 
-  return { info, status, check, install }
+  const available = status.state === 'available' ? status
+    : status.state === 'error' ? status.update : undefined
+  return { info, status, available, check, install }
 }

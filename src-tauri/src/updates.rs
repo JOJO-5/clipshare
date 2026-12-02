@@ -97,6 +97,19 @@ mod windows {
         Installing,
     }
 
+    fn request_error(error: Error) -> String {
+        match error {
+            Error::Reqwest(error) if error.is_timeout() => {
+                "连接超时，请检查 Windows 系统代理或网络连接。".into()
+            }
+            Error::Reqwest(error) if error.is_connect() => {
+                "无法连接 GitHub，请检查 Windows 系统代理或网络连接。".into()
+            }
+            Error::Reqwest(error) => error.without_url().to_string(),
+            error => error.to_string(),
+        }
+    }
+
     async fn find_update(app: &AppHandle) -> Result<Option<Update>, Error> {
         let Some(package) = Package::installed() else {
             return Ok(None);
@@ -127,7 +140,7 @@ mod windows {
             }),
             Ok(None) => Ok(UpdateCheck::Current),
             Err(Error::ReleaseNotFound) => Ok(UpdateCheck::NoManifest),
-            Err(error) => Err(error.to_string()),
+            Err(error) => Err(request_error(error)),
         }
     }
 
@@ -144,10 +157,17 @@ mod windows {
             .map_err(|_| "更新正在进行。".to_string())?;
         let mut update = find_update(&app)
             .await
-            .map_err(|error| error.to_string())?
+            .map_err(|error| match error {
+                Error::ReleaseNotFound => "重新检查更新失败。暂时无法取得 GitHub 更新清单。".into(),
+                error => format!("重新检查更新失败。{}", request_error(error)),
+            })?
             .filter(|update| update.version == version)
             .ok_or_else(|| "可用版本已变化，请重新检查更新。".to_string())?;
         update.timeout = Some(Duration::from_secs(900));
+        let _ = progress.send(Progress::Downloading {
+            downloaded: 0,
+            total: None,
+        });
 
         let mut downloaded = 0u64;
         let mut reported = 0u64;
@@ -155,7 +175,10 @@ mod windows {
             .download(
                 |size, total| {
                     downloaded += size as u64;
-                    if downloaded - reported >= 512 * 1024 || Some(downloaded) == total {
+                    if reported == 0
+                        || downloaded - reported >= 512 * 1024
+                        || Some(downloaded) == total
+                    {
                         let _ = progress.send(Progress::Downloading { downloaded, total });
                         reported = downloaded;
                     }
@@ -166,14 +189,20 @@ mod windows {
             )
             .await
             .map_err(|error| match error {
-                Error::Minisign(_) | Error::Base64(_) | Error::SignatureUtf8(_) => {
+                Error::Minisign(_)
+                | Error::Base64(_)
+                | Error::SignatureUtf8(_)
+                | Error::MissingSignedVersion
+                | Error::SignedVersionMismatch { .. } => {
                     "安装包签名校验失败，请在 GitHub 下载官方安装包。".to_string()
                 }
-                other => other.to_string(),
+                error => format!("下载安装包失败。{}", request_error(error)),
             })?;
 
         let _ = progress.send(Progress::Installing);
-        update.install(bytes).map_err(|error| error.to_string())
+        update
+            .install(bytes)
+            .map_err(|error| format!("启动安装程序失败。{error}"))
     }
 }
 

@@ -5,11 +5,16 @@ import { invoke } from '@tauri-apps/api/core'
 import { errorText } from '../connection'
 import type { useUpdates } from '../updates'
 
+function formatMegabytes(bytes: number) {
+  return (bytes / (1024 * 1024)).toFixed(1)
+}
+
 export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates> }) {
-  const { info, status, check, install } = updates
+  const { info, status, available, check, install } = updates
   const [modal, context] = Modal.useModal()
   const [linkError, setLinkError] = useState('')
-  const installing = status.state === 'downloading' || status.state === 'verifying' || status.state === 'installing'
+  const installing = status.state === 'preparing' || status.state === 'downloading'
+    || status.state === 'verifying' || status.state === 'installing'
 
   const openReleases = async () => {
     setLinkError('')
@@ -20,13 +25,14 @@ export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates
     }
   }
 
-  const confirmInstall = async (version: string) => {
+  const confirmInstall = async () => {
+    if (!available) return
     if (await modal.confirm({
-      title: '更新到 ' + version,
+      title: '更新到 ' + available.version,
       content: '下载并校验完成后，ClipShare 会退出并启动安装程序。同步会暂时中断。',
       okText: '下载并更新',
       cancelText: '取消',
-    })) await install(version)
+    })) await install(available)
   }
 
   return (
@@ -39,19 +45,30 @@ export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates
       </div>
       {info && !info.supported && <p className="hint">请从 GitHub 下载适用于当前系统的安装包。</p>}
       {status.state === 'current' && <p className="hint" role="status">已是最新正式版。</p>}
-      {status.state === 'no_manifest' && <p className="hint" role="status">目前没有可用的签名更新包。</p>}
-      {status.state === 'error' && <p className="action-error" role="alert">{status.message}</p>}
+      {status.state === 'no_manifest' && <p className="hint" role="status">暂时无法取得 GitHub 更新清单。</p>}
       {linkError && <p className="action-error" role="alert">{linkError}</p>}
-      {status.state === 'available' && (
+      {available && (
         <div className="update-release">
-          <strong role="status">发现新版 {status.version}</strong>
-          {status.notes && <p className="update-notes">{status.notes}</p>}
+          <strong role="status">发现新版 {available.version}</strong>
+          {available.notes && <p className="update-notes">{available.notes}</p>}
         </div>
       )}
+      {status.state === 'error' && <p className="action-error" role="alert">{status.message}</p>}
+      {status.state === 'preparing' && <p className="hint" role="status">正在确认更新版本…</p>}
       {status.state === 'downloading' && (
         <div role="status" className="update-progress">
-          <span className="hint">已下载 {(status.downloaded / (1024 * 1024)).toFixed(1)} MB</span>
-          {status.total && <Progress percent={Math.min(100, Math.floor(status.downloaded / status.total * 100))} size="small" />}
+          <span className="hint">
+            {status.downloaded === 0 ? '正在连接下载服务器…' : (
+              `已下载 ${formatMegabytes(status.downloaded)}${status.total ? ' / ' + formatMegabytes(status.total) : ''} MB`
+            )}
+          </span>
+          {status.total ? (
+            <Progress
+              percent={Math.min(100, Math.floor(status.downloaded / status.total * 100))}
+              size="small"
+              strokeColor="var(--accent)"
+            />
+          ) : null}
         </div>
       )}
       {status.state === 'verifying' && <p className="hint" role="status">正在校验安装包签名…</p>}
@@ -62,9 +79,9 @@ export function UpdatePanel({ updates }: { updates: ReturnType<typeof useUpdates
             检查更新
           </Button>
         )}
-        {status.state === 'available' && (
-          <Button size="small" type="primary" onClick={() => void confirmInstall(status.version)}>
-            下载并更新
+        {available && (
+          <Button size="small" type="primary" onClick={() => void confirmInstall()}>
+            {status.state === 'error' ? '重试下载' : '下载并更新'}
           </Button>
         )}
         <Button size="small" type="link" onClick={() => void openReleases()}>查看 GitHub 发布</Button>
