@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{ErrorKind, Result as IoResult};
 use std::time::Instant;
 
@@ -24,9 +25,31 @@ pub(crate) struct PushPeerSnapshot {
 }
 
 pub(crate) struct PushBatch {
-    pub frames: Vec<SendFrame>,
-    pub on_delivery: Box<dyn Fn(&[SendFrame], &Delivery) + Send + Sync>,
+    frames: Vec<SendFrame>,
+    fingerprint: u64,
+    on_delivery: Box<dyn Fn(&[SendFrame], &Delivery) + Send + Sync>,
 }
+
+impl PushBatch {
+    pub fn new(
+        frames: Vec<SendFrame>,
+        on_delivery: impl Fn(&[SendFrame], &Delivery) + Send + Sync + 'static,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        frames.len().hash(&mut hasher);
+        for frame in &frames {
+            frame.kind.hash(&mut hasher);
+            frame.data.hash(&mut hasher);
+        }
+        Self {
+            frames,
+            fingerprint: hasher.finish(),
+            on_delivery: Box::new(on_delivery),
+        }
+    }
+}
+
+const REPEATED_COPY_WINDOW: Duration = Duration::from_secs(3);
 
 struct Link {
     snapshot: PushPeerSnapshot,
@@ -34,7 +57,24 @@ struct Link {
     baseline: ClipboardStamp,
     socket: Option<TcpStream>,
     pending: Option<Arc<PushBatch>>,
+    sending_fingerprint: Option<u64>,
+    last_delivery: Option<(u64, Instant)>,
     stopped: bool,
+}
+
+impl Link {
+    fn is_repeated_copy(&self, fingerprint: u64) -> bool {
+        // Compare against the latest outstanding copy before checking the last delivery.
+        if let Some(pending) = &self.pending {
+            return pending.fingerprint == fingerprint;
+        }
+        if let Some(sending) = self.sending_fingerprint {
+            return sending == fingerprint;
+        }
+        self.last_delivery.is_some_and(|(delivered, at)| {
+            delivered == fingerprint && at.elapsed() < REPEATED_COPY_WINDOW
+        })
+    }
 }
 
 pub(crate) struct PushPeer {
@@ -57,6 +97,8 @@ impl PushPeer {
                 baseline: ClipboardStamp::default(),
                 socket: None,
                 pending: None,
+                sending_fingerprint: None,
+                last_delivery: None,
                 stopped: false,
             }),
             retry: Condvar::new(),
@@ -82,6 +124,7 @@ impl PushPeer {
         if !link.stopped
             && link.snapshot.phase == PushPhase::Connected
             && link.generation == generation
+            && !link.is_repeated_copy(batch.fingerprint)
         {
             link.pending = Some(batch);
         }
@@ -176,7 +219,9 @@ impl PushPeer {
                 if link.stopped {
                     return Ok(());
                 }
-                link.pending.take()
+                let batch = link.pending.take();
+                link.sending_fingerprint = batch.as_ref().map(|batch| batch.fingerprint);
+                batch
             };
             if let Some(batch) = batch {
                 let delivery =
@@ -187,9 +232,11 @@ impl PushPeer {
                     if link.stopped {
                         return Ok(());
                     }
+                    link.sending_fingerprint = None;
                     link.snapshot.detail = delivery.detail.clone();
                     if sent {
                         link.snapshot.delivered += 1;
+                        link.last_delivery = Some((batch.fingerprint, Instant::now()));
                     } else if delivery.reconnect {
                         link.snapshot.phase = PushPhase::Reconnecting;
                     }
@@ -273,13 +320,13 @@ mod tests {
     }
 
     fn batch(text: &[u8]) -> Arc<PushBatch> {
-        Arc::new(PushBatch {
-            frames: vec![SendFrame {
+        Arc::new(PushBatch::new(
+            vec![SendFrame {
                 kind: TYPE_TEXT,
                 data: text.to_vec(),
             }],
-            on_delivery: Box::new(|_, _| {}),
-        })
+            |_, _| {},
+        ))
     }
 
     #[test]
@@ -298,9 +345,10 @@ mod tests {
         let port = port();
         let receiver = NetworkManager::new();
         let (received, contents) = channel();
+        let reject_first = AtomicBool::new(true);
         receiver
             .start_receiver(port, move |data, _, _| {
-                if data == b"reject" {
+                if reject_first.swap(false, Ordering::Relaxed) {
                     return Err("clipboard temporarily unavailable".to_string());
                 }
                 received.send(data).unwrap();
@@ -314,25 +362,80 @@ mod tests {
         let (report, reports) = channel();
         sender.enqueue(
             generation,
-            Arc::new(PushBatch {
-                frames: vec![SendFrame {
+            Arc::new(PushBatch::new(
+                vec![SendFrame {
                     kind: TYPE_TEXT,
                     data: b"reject".to_vec(),
                 }],
-                on_delivery: Box::new(move |_, delivery| {
+                move |_, delivery| {
                     report.send(delivery.clone()).unwrap();
-                }),
-            }),
+                },
+            )),
         );
         let delivery = reports.recv_timeout(Duration::from_secs(2)).unwrap();
         assert_eq!(delivery.state, DeliveryState::Failed);
         assert!(!delivery.reconnect);
         assert_eq!(sender.connected_generation(stamp), Some(generation));
-        sender.enqueue(generation, batch(b"second copy"));
+        sender.enqueue(generation, batch(b"reject"));
         assert_eq!(
             contents.recv_timeout(Duration::from_secs(2)).unwrap(),
-            b"second copy"
+            b"reject"
         );
+        sender.stop();
+        receiver.disconnect();
+    }
+
+    #[test]
+    fn repeated_clipboard_stamp_changes_deliver_the_same_payload_only_once() {
+        let port = port();
+        let receiver = NetworkManager::new();
+        let (received, contents) = channel();
+        receiver
+            .start_receiver(port, move |data, _, _| {
+                received.send(data).unwrap();
+            })
+            .unwrap();
+        let sender = peer(port);
+        wait_for(|| sender.snapshot().phase == PushPhase::Connected);
+        let baseline = sender.link.lock().unwrap().baseline;
+        let enqueue = |offset, text| {
+            let generation = sender
+                .connected_generation(baseline.wrapping_add(offset))
+                .unwrap();
+            sender.enqueue(generation, batch(text));
+        };
+
+        enqueue(1, b"one clipboard copy");
+        assert_eq!(
+            contents.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"one clipboard copy"
+        );
+        wait_for(|| sender.snapshot().delivered == 1);
+        thread::sleep(Duration::from_millis(1900));
+        enqueue(2, b"one clipboard copy");
+        assert_eq!(
+            contents.recv_timeout(Duration::from_millis(400)),
+            Err(RecvTimeoutError::Timeout)
+        );
+
+        enqueue(3, b"another copy");
+        assert_eq!(
+            contents.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"another copy"
+        );
+        enqueue(4, b"one clipboard copy");
+        assert_eq!(
+            contents.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"one clipboard copy"
+        );
+        wait_for(|| sender.snapshot().delivered == 3);
+        thread::sleep(REPEATED_COPY_WINDOW);
+        enqueue(5, b"one clipboard copy");
+        assert_eq!(
+            contents.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"one clipboard copy"
+        );
+
         sender.stop();
         receiver.disconnect();
     }

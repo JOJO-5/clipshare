@@ -265,18 +265,15 @@ fn observe_clipboard(
             if let Some((payload, recipients, bytes)) = queued.take() {
                 let delivery_app = app.clone();
                 let delivery_logs = Arc::clone(&logs);
-                let batch = Arc::new(PushBatch {
-                    frames: payload.frames,
-                    on_delivery: Box::new(move |frames, delivery| {
-                        record_delivery(
-                            &delivery_app,
-                            &delivery_logs,
-                            &payload.label,
-                            frames,
-                            delivery,
-                        );
-                    }),
-                });
+                let batch = Arc::new(PushBatch::new(payload.frames, move |frames, delivery| {
+                    record_delivery(
+                        &delivery_app,
+                        &delivery_logs,
+                        &payload.label,
+                        frames,
+                        delivery,
+                    );
+                }));
                 in_flight.push((Arc::downgrade(&batch), bytes));
                 for (peer, generation) in recipients {
                     peer.enqueue(generation, Arc::clone(&batch));
