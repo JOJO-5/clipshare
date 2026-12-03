@@ -189,6 +189,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fresh_receiver_waits_for_a_previous_listener_to_release_the_port() {
+        let previous = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, 0)).unwrap();
+        let port = previous.local_addr().unwrap().port();
+        let releasing = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            drop(previous);
+        });
+        let receiver = NetworkManager::new();
+        receiver.start_receiver(port, |_, _, _| {}).unwrap();
+        assert!(receiver.get_status() == ConnectionStatus::Connecting);
+        releasing.join().unwrap();
+        receiver.disconnect();
+    }
+
+    #[test]
     fn receiver_reuses_memory_after_a_payload_is_released() {
         let budget = ReceiveBudget::default();
         let large = budget.reserve(MAX_MESSAGE_SIZE).unwrap();

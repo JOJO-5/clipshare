@@ -1,6 +1,7 @@
 Unicode true
 SetCompressor /SOLID lzma
 RequestExecutionLevel user
+!addplugindir "{{additional_plugins_path}}"
 !include MUI2.nsh
 !include FileFunc.nsh
 
@@ -70,17 +71,21 @@ Section
   IfErrors update_failed
 
 try_replace:
-  ; The updater starts us before exiting. Give its process time to release the executable.
+  ; A replaceable file does not prove that the old process released its listener.
   StrCpy $2 25
 replace_exe:
+  nsis_tauri_utils::FindProcessCurrentUser "${Executable}"
+  Pop $0
+  StrCmp $0 1 0 wait_for_exit
   System::Call 'kernel32::MoveFileExW(w "$StagedExe", w "$INSTDIR\${Executable}", i 9) i.r0'
   StrCmp $0 1 replaced
+wait_for_exit:
   Sleep 200
   IntOp $2 $2 - 1
   IntCmp $2 0 busy replace_exe replace_exe
 
 busy:
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请退出正在运行的 ClipShare Win7，然后点击重试。" /SD IDCANCEL IDRETRY try_replace
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "请从系统托盘退出当前账号下正在运行的 ClipShare，然后点击重试。" /SD IDCANCEL IDRETRY try_replace
   Goto update_failed
 
 replaced:
@@ -103,7 +108,11 @@ finished:
 SectionEnd
 
 Function .onInstSuccess
+  nsis_tauri_utils::FindProcessCurrentUser "${Executable}"
+  Pop $0
+  StrCmp $0 1 0 done
   ${GetParameters} $0
   ${GetOptions} $0 "/ARGS" $1
   Exec '"$INSTDIR\${Executable}" $1'
+done:
 FunctionEnd

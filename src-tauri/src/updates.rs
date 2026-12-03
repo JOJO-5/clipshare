@@ -85,6 +85,7 @@ pub fn open_release_downloads(app: AppHandle) -> Result<(), String> {
 #[cfg(windows)]
 mod windows {
     use super::*;
+    use crate::commands::{restore_saved_connection, AppState};
     use std::time::Duration;
     use tauri::{ipc::Channel, State};
     use tauri_plugin_updater::{Error, Update, UpdaterExt};
@@ -186,6 +187,7 @@ mod windows {
     pub async fn install_app_update(
         app: AppHandle,
         lock: State<'_, UpdateInstallLock>,
+        state: State<'_, AppState>,
         version: String,
         progress: Channel<Progress>,
     ) -> Result<(), String> {
@@ -238,9 +240,15 @@ mod windows {
             })?;
 
         let _ = progress.send(Progress::Installing);
-        update
-            .install(bytes)
-            .map_err(|error| format!("启动安装程序失败。{error}"))
+        let _connection_operation = state.suspend_connections_for_update(&app)?;
+        if let Err(error) = update.install(bytes) {
+            let message = format!("启动安装程序失败。{error}");
+            return match restore_saved_connection(app, state.inner()) {
+                Ok(()) => Err(message),
+                Err(restore_error) => Err(format!("{message} 恢复连接也失败了。{restore_error}")),
+            };
+        }
+        Ok(())
     }
 }
 

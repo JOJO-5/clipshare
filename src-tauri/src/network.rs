@@ -573,20 +573,16 @@ impl NetworkManager {
 
     fn start_listener(&self, endpoint: ConnectionEndpoint) -> Result<(TcpListener, u64), String> {
         let port = endpoint.listen_port().expect("listener endpoint");
-        let replacing_listener = self.status.lock().unwrap().endpoint.as_ref()
-            .and_then(ConnectionEndpoint::listen_port) == Some(port);
         self.disconnect();
         let session_id = self.replace_session(Some(endpoint));
         let mut bound = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
-        // A previous accept loop can still own its socket briefly while exiting.
-        if replacing_listener {
-            for _ in 0..20 {
-                if !matches!(&bound, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse) {
-                    break;
-                }
-                thread::sleep(Duration::from_millis(20));
-                bound = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
+        // The previous listener may still be releasing the port during an upgrade handoff.
+        for _ in 0..20 {
+            if !matches!(&bound, Err(error) if error.kind() == std::io::ErrorKind::AddrInUse) {
+                break;
             }
+            thread::sleep(Duration::from_millis(20));
+            bound = TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, port));
         }
         let listener = match bound {
             Ok(listener) => listener,

@@ -139,6 +139,25 @@ impl Default for AppState {
     }
 }
 
+#[cfg(windows)]
+impl AppState {
+    pub(crate) fn suspend_connections_for_update(
+        &self,
+        app: &tauri::AppHandle,
+    ) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+        let busy = "正在处理剪贴板传输，请稍后重试更新。";
+        let operation = self
+            .manual_send
+            .try_operation()
+            .map_err(|_| busy.to_string())?;
+        let network = self.network.try_lock().map_err(|_| busy.to_string())?;
+        // Leave the saved role and resume settings intact for the next process.
+        self.push.pause(app);
+        network.disconnect();
+        Ok(operation)
+    }
+}
+
 #[command]
 pub fn get_config() -> AppConfig {
     AppConfig::load()

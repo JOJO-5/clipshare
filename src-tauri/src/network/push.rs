@@ -144,7 +144,12 @@ impl PushPeer {
         let mut retry_delay = Duration::from_secs(1);
         let mut generation = 0;
         while !self.link.lock().unwrap().stopped {
-            let detail = self.open(target).err().map(|error| match error.kind() {
+            let error = self.open(target).err();
+            let protocol_error = error
+                .as_ref()
+                .is_some_and(|error| error.kind() == ErrorKind::InvalidData);
+            let detail = error.map(|error| match error.kind() {
+                ErrorKind::InvalidData => format!("接收端协议异常。{error}"),
                 ErrorKind::ConnectionRefused => "目标拒绝连接，请确认接收端已开始监听。".into(),
                 ErrorKind::UnexpectedEof
                 | ErrorKind::ConnectionReset
@@ -159,7 +164,9 @@ impl PushPeer {
             }
             if link.generation != generation {
                 generation = link.generation;
-                retry_delay = Duration::from_secs(1);
+                if !protocol_error {
+                    retry_delay = Duration::from_secs(1);
+                }
             }
             let changed = link.snapshot.phase != PushPhase::Reconnecting
                 || detail
@@ -173,13 +180,15 @@ impl PushPeer {
             if changed {
                 (self.changed)();
             }
+            let retry_limit = Duration::from_secs(if protocol_error { 15 } else { 5 });
+            retry_delay = retry_delay.min(retry_limit);
             let link = self.link.lock().unwrap();
             drop(
                 self.retry
                     .wait_timeout_while(link, retry_delay, |link| !link.stopped)
                     .unwrap(),
             );
-            retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
+            retry_delay = (retry_delay * 2).min(retry_limit);
         }
     }
 
@@ -258,7 +267,13 @@ impl PushPeer {
                 if header.data_len != 0
                     || !matches!(header.msg_type, TYPE_HEARTBEAT | TYPE_ACK | TYPE_NACK)
                 {
-                    return Err(ErrorKind::InvalidData.into());
+                    return Err(std::io::Error::new(
+                        ErrorKind::InvalidData,
+                        format!(
+                            "目标返回了自动推送不支持的消息（类型 0x{:02X}，{} 字节）。请确认目标已开启「多设备接收」。",
+                            header.msg_type, header.data_len
+                        ),
+                    ));
                 }
                 last_seen = Instant::now();
             } else if last_seen.elapsed() >= HEARTBEAT_TIMEOUT {
@@ -436,6 +451,85 @@ mod tests {
             b"one clipboard copy"
         );
 
+        sender.stop();
+        receiver.disconnect();
+    }
+
+    #[test]
+    fn push_recovers_after_receiver_restart_without_a_new_clipboard_copy() {
+        let port = port();
+        let old_receiver = NetworkManager::new();
+        let (received_before, contents_before) = channel();
+        old_receiver
+            .start_receiver(port, move |data, _, _| {
+                received_before.send(data).unwrap();
+            })
+            .unwrap();
+        let sender = peer(port);
+        wait_for(|| sender.snapshot().phase == PushPhase::Connected);
+        let first_generation = sender.link.lock().unwrap().generation;
+        sender.enqueue(first_generation, batch(b"copy before restart"));
+        assert_eq!(
+            contents_before
+                .recv_timeout(Duration::from_secs(2))
+                .unwrap(),
+            b"copy before restart"
+        );
+        wait_for(|| sender.snapshot().delivered == 1);
+
+        old_receiver.disconnect();
+        wait_for(|| sender.snapshot().phase == PushPhase::Reconnecting);
+        let receiver = NetworkManager::new();
+        let (received, contents) = channel();
+        receiver
+            .start_receiver(port, move |data, _, _| {
+                received.send(data).unwrap();
+            })
+            .unwrap();
+        wait_for(|| sender.snapshot().phase == PushPhase::Connected);
+        let generation = sender.link.lock().unwrap().generation;
+        assert_ne!(generation, first_generation);
+
+        assert_eq!(
+            contents.recv_timeout(HEARTBEAT_TIMEOUT * 4),
+            Err(RecvTimeoutError::Timeout)
+        );
+        assert!(sender.snapshot().phase == PushPhase::Connected);
+        assert_eq!(sender.link.lock().unwrap().generation, generation);
+        assert_eq!(receiver.connection_snapshot().peer_count, 1);
+        assert_eq!(sender.snapshot().delivered, 1);
+
+        sender.enqueue(generation, batch(b"first new copy"));
+        assert_eq!(
+            contents.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"first new copy"
+        );
+
+        sender.stop();
+        receiver.disconnect();
+    }
+
+    #[test]
+    fn reports_an_incompatible_listener_and_connects_once_it_is_replaced() {
+        let port = port();
+        let legacy = NetworkManager::new();
+        legacy.start_server(port, |_, _| {}).unwrap();
+        let sender = peer(port);
+        wait_for(|| sender.snapshot().phase == PushPhase::Connected);
+        assert!(legacy.send_text("reply from a two-way listener").is_err());
+        wait_for(|| {
+            let snapshot = sender.snapshot();
+            snapshot.phase == PushPhase::Reconnecting
+                && snapshot.detail.as_deref().is_some_and(|detail| {
+                    detail.contains("类型 0x01") && detail.contains("多设备接收")
+                })
+        });
+
+        legacy.disconnect();
+        let receiver = NetworkManager::new();
+        receiver.start_receiver(port, |_, _, _| {}).unwrap();
+        wait_for(|| sender.snapshot().phase == PushPhase::Connected);
+        assert!(sender.snapshot().detail.is_none());
         sender.stop();
         receiver.disconnect();
     }

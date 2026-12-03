@@ -89,6 +89,11 @@ $template = Get-Content -LiteralPath $templatePath -Raw
 if ($template -notmatch 'MoveFileExW' -or $template -match 'WriteUninstaller|RmDir|taskkill') {
     throw 'The lightweight installer must replace the executable and preserve the original uninstaller and runtime.'
 }
+if ($template -notmatch '!addplugindir "\{\{additional_plugins_path\}\}"' -or
+    $template -notmatch '(?s)replace_exe:.*FindProcessCurrentUser.*StrCmp \$0 1 0 wait_for_exit.*MoveFileExW' -or
+    $template -notmatch '(?s)Function \.onInstSuccess\s+nsis_tauri_utils::FindProcessCurrentUser.*StrCmp \$0 1 0 done.*Exec ') {
+    throw 'The lightweight installer must wait for existing ClipShare instances and avoid a duplicate launch.'
+}
 if ($win7Build -notlike '*tauri.win7.lite.conf.json*' -or $win7Build -notlike '*ClipShare.Win7.Lite_*') {
     throw 'The Win7 workflow must produce the lightweight installer alongside the full one.'
 }
