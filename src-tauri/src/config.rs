@@ -1,7 +1,10 @@
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+static CONFIG_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -31,6 +34,12 @@ pub struct AppConfig {
     pub autostart: bool,
     #[serde(default)]
     pub(crate) send_targets: Vec<SavedTarget>,
+    #[serde(default)]
+    pub(crate) selected_send_targets: Vec<SendTarget>,
+    #[serde(default = "default_true")]
+    pub(crate) resume_connection: bool,
+    #[serde(default)]
+    pub(crate) resume_push: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,7 +93,8 @@ pub enum StartupConnection {
     Server { port: u16 },
     Receiver { port: u16 },
     Client { ip: String, port: u16 },
-    Sender,
+    Sender { auto_push: Option<Vec<SendTarget>> },
+    Disconnected,
 }
 
 fn default_role() -> String {
@@ -122,6 +132,9 @@ impl Default for AppConfig {
             minimize_to_tray: true,
             autostart: false,
             send_targets: Vec::new(),
+            selected_send_targets: Vec::new(),
+            resume_connection: true,
+            resume_push: false,
         }
     }
 }
@@ -133,6 +146,8 @@ impl AppConfig {
         }
         self.role = "server".to_string();
         self.port = port;
+        self.resume_connection = true;
+        self.resume_push = false;
         Ok(())
     }
 
@@ -147,6 +162,8 @@ impl AppConfig {
         self.role = "client".to_string();
         self.target_ip = ip.to_string();
         self.target_port = port;
+        self.resume_connection = true;
+        self.resume_push = false;
         Ok(())
     }
 
@@ -156,13 +173,31 @@ impl AppConfig {
         Ok(())
     }
 
+    pub(crate) fn remembered_send_targets(&self) -> Vec<SendTarget> {
+        self.selected_send_targets
+            .iter()
+            .filter(|target| {
+                self.send_targets
+                    .iter()
+                    .any(|entry| &entry.target == *target)
+            })
+            .take(MAX_SEND_TARGETS)
+            .cloned()
+            .collect()
+    }
+
     pub fn startup_connection(&self) -> Result<StartupConnection, String> {
+        if !self.resume_connection {
+            return Ok(StartupConnection::Disconnected);
+        }
         match self.role.as_str() {
             "server" if self.port > 0 => Ok(StartupConnection::Server { port: self.port }),
             "server" => Err("Saved server port is invalid".to_string()),
             "receiver" if self.port > 0 => Ok(StartupConnection::Receiver { port: self.port }),
             "receiver" => Err("Saved receiver port is invalid".to_string()),
-            "sender" => Ok(StartupConnection::Sender),
+            "sender" => Ok(StartupConnection::Sender {
+                auto_push: self.resume_push.then(|| self.remembered_send_targets()),
+            }),
             "client" => {
                 let ip = self.target_ip.trim();
                 if ip.is_empty() {
@@ -199,27 +234,131 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = Self::config_path();
-        if path.exists() {
-            let content = fs::read_to_string(&path).unwrap_or_default();
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            Self::default()
-        }
+        let _lock = CONFIG_LOCK.lock().unwrap();
+        Self::read_from_disk()
     }
 
-    pub fn save(&self) -> Result<(), String> {
-        let dir = Self::config_dir();
-        fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    pub(crate) fn update(
+        change: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> Result<Self, String> {
+        let _lock = CONFIG_LOCK.lock().unwrap();
+        let mut config = Self::read_from_disk();
+        change(&mut config)?;
+        config.write_to_disk(&Self::config_path())?;
+        Ok(config)
+    }
+
+    fn read_from_disk() -> Self {
+        fs::read_to_string(Self::config_path())
+            .ok()
+            .and_then(|content| serde_json::from_str(&content).ok())
+            .unwrap_or_default()
+    }
+
+    fn write_to_disk(&self, path: &Path) -> Result<(), String> {
+        if let Some(directory) = path.parent() {
+            fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+        }
         let content = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        fs::write(Self::config_path(), content).map_err(|e| e.to_string())?;
-        Ok(())
+        let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+        let result = fs::write(&temp, content).and_then(|()| fs::rename(&temp, path));
+        if result.is_err() {
+            let _ = fs::remove_file(temp);
+        }
+        result.map_err(|e| e.to_string())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sender_restores_only_the_last_selected_saved_devices() {
+        let mut config: AppConfig = serde_json::from_str(r#"{
+            "role": "sender",
+            "send_targets": [{"ip":"192.168.1.20","port":9527}, {"ip":"192.168.1.21","port":9527}],
+            "selected_send_targets": [{"ip":"192.168.1.21","port":9527}, {"ip":"192.168.1.22","port":9527}],
+            "resume_push": true
+        }"#).unwrap();
+
+        let selected = vec![SendTarget {
+            ip: "192.168.1.21".into(),
+            port: 9527,
+        }];
+        assert_eq!(
+            config.startup_connection().unwrap(),
+            StartupConnection::Sender {
+                auto_push: Some(selected.clone())
+            }
+        );
+
+        config.resume_push = false;
+        let paused: AppConfig =
+            serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert_eq!(
+            paused.startup_connection().unwrap(),
+            StartupConnection::Sender { auto_push: None }
+        );
+        assert_eq!(paused.remembered_send_targets(), selected);
+    }
+
+    #[test]
+    fn legacy_sender_config_restores_manual_mode_without_selecting_the_entire_book() {
+        let config: AppConfig = serde_json::from_str(
+            r#"{"role":"sender","send_targets":[{"ip":"192.168.1.20","port":9527}]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            config.startup_connection().unwrap(),
+            StartupConnection::Sender { auto_push: None }
+        );
+        assert!(config.remembered_send_targets().is_empty());
+    }
+
+    #[test]
+    fn explicitly_stopped_connection_stays_stopped_and_keeps_its_mode() {
+        let mut config = AppConfig::default();
+        config.remember_receiver_connection(18789).unwrap();
+        config.resume_connection = false;
+        let mut saved: AppConfig =
+            serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert_eq!(saved.role, "receiver");
+        assert_eq!(saved.port, 18789);
+        assert_eq!(
+            saved.startup_connection().unwrap(),
+            StartupConnection::Disconnected
+        );
+
+        saved.remember_receiver_connection(18789).unwrap();
+        assert_eq!(
+            saved.startup_connection().unwrap(),
+            StartupConnection::Receiver { port: 18789 }
+        );
+    }
+
+    #[test]
+    fn config_write_replaces_saved_preferences_without_leaving_a_partial_file() {
+        let suffix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let directory = std::env::temp_dir().join(format!("clipshare-config-test-{suffix}"));
+        let path = directory.join("config.json");
+        let mut config = AppConfig::default();
+        config.write_to_disk(&path).unwrap();
+        config.remember_receiver_connection(18789).unwrap();
+        config.write_to_disk(&path).unwrap();
+
+        let saved: AppConfig = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(
+            saved.startup_connection().unwrap(),
+            StartupConnection::Receiver { port: 18789 }
+        );
+        assert_eq!(fs::read_dir(&directory).unwrap().count(), 1);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(directory).unwrap();
+    }
 
     #[test]
     fn legacy_saved_send_addresses_load_and_keep_optional_device_names() {

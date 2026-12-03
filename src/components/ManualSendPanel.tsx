@@ -44,7 +44,6 @@ const pushStatus = {
 
 export function ManualSendPanel({ initialTargets, push, ready, connectionAvailable, busy, onBusyChange, onActivate }: Props) {
   const [targets, setTargets] = useState(initialTargets)
-  const [selected, setSelected] = useState<string[]>([])
   const [draft, setDraft] = useState('')
   const [name, setName] = useState('')
   const [editing, setEditing] = useState<string>()
@@ -56,7 +55,7 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
 
   const active = push.state.active
   const peerByAddress = new Map(push.state.peers.map(peer => [addressOf(peer.target), peer]))
-  const selectedAddresses = active ? [...peerByAddress.keys()] : selected
+  const selectedAddresses = push.state.selected_targets.map(addressOf)
   const online = push.state.peers.filter(peer => peer.phase === 'connected').length
 
   const save = async (next: SendTarget[]) => {
@@ -65,7 +64,6 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
     try {
       const saved = await invoke<SendTarget[]>('save_send_targets', { targets: next })
       setTargets(saved)
-      setSelected(previous => previous.filter(key => saved.some(target => addressOf(target) === key)))
       setDeliveries(previous => Object.fromEntries(saved.flatMap(target => {
         const address = addressOf(target)
         return previous[address] ? [[address, previous[address]]] : []
@@ -102,11 +100,7 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
     onBusyChange(true)
     try {
       await push.change(command, addresses && targets.filter(target => addresses.includes(addressOf(target))))
-      if (addresses) setSelected(addresses)
-      if (command === 'pause_push') {
-        setSelected(selectedAddresses)
-        setPaused(true)
-      }
+      if (command === 'pause_push') setPaused(true)
     } catch (cause) {
       setError(errorText(cause))
     } finally {
@@ -116,12 +110,11 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
 
   const chooseTarget = (address: string, checked: boolean) => {
     const next = checked ? [...selectedAddresses, address] : selectedAddresses.filter(key => key !== address)
-    if (active) void changePush('set_push_targets', next)
-    else setSelected(next)
+    void changePush('set_push_targets', next)
   }
 
   const send = async (retry?: SendTarget) => {
-    const destinations = retry ? [retry] : targets.filter(target => selected.includes(addressOf(target)))
+    const destinations = retry ? [retry] : targets.filter(target => selectedAddresses.includes(addressOf(target)))
     if (busy || active || !ready || destinations.length === 0 || (retry && !report)) return
 
     setError('')

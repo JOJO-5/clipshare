@@ -39,6 +39,7 @@ impl Drop for PushRun {
 pub(crate) struct PushSnapshot {
     active: bool,
     peers: Vec<PushPeerSnapshot>,
+    selected_targets: Vec<SendTarget>,
     error: Option<String>,
 }
 
@@ -53,6 +54,40 @@ impl PushState {
         }
     }
 
+    pub(super) fn start(
+        &self,
+        targets: Vec<SendTarget>,
+        app: tauri::AppHandle,
+        state: &AppState,
+    ) -> Result<(), String> {
+        let mut current = self.run.lock().unwrap();
+        if current.is_some() {
+            return Err("自动推送已开启。".into());
+        }
+        let baseline = clipboard_stamp();
+        let event_app = app.clone();
+        let run = PushRun {
+            active: Arc::new(AtomicBool::new(true)),
+            peers: Peers::default(),
+            error: Arc::new(Mutex::new(None)),
+            changed: Arc::new(move || {
+                let _ = event_app.emit("push-changed", ());
+            }),
+        };
+        run.select(targets);
+        let suppression = Arc::clone(&state.clipboard_suppression);
+        let logs = Arc::clone(&state.logs);
+        let active = Arc::clone(&run.active);
+        let peers = Arc::clone(&run.peers);
+        let error = Arc::clone(&run.error);
+        *current = Some(run);
+        drop(current);
+        thread::spawn(move || {
+            observe_clipboard(baseline, active, peers, suppression, app, logs, error)
+        });
+        Ok(())
+    }
+
     pub(super) fn retain_saved(&self, saved: &[SavedTarget], app: &tauri::AppHandle) {
         if let Some(run) = self.run.lock().unwrap().as_ref() {
             run.peers.lock().unwrap().retain(|target, peer| {
@@ -62,14 +97,16 @@ impl PushState {
                 }
                 keep
             });
-            let _ = app.emit("push-changed", ());
         }
+        let _ = app.emit("push-changed", ());
     }
 
     fn snapshot(&self) -> PushSnapshot {
+        let selected_targets = AppConfig::load().remembered_send_targets();
         let run = self.run.lock().unwrap();
         PushSnapshot {
             active: run.is_some(),
+            selected_targets,
             peers: run.as_ref().map_or_else(Vec::new, |run| {
                 run.peers
                     .lock()
@@ -116,35 +153,21 @@ pub(crate) fn start_push(
 ) -> Result<PushSnapshot, String> {
     let _operation = state.manual_send.try_operation()?;
     require_manual_sender(state.inner())?;
-    let targets = selected_targets(targets)?;
-    if targets.is_empty() {
-        return Err("请先勾选接收设备。".into());
-    }
-    let mut current = state.push.run.lock().unwrap();
-    if current.is_some() {
+    if state.push.active() {
         return Err("自动推送已开启。".into());
     }
-    let baseline = clipboard_stamp();
-    let event_app = app.clone();
-    let run = PushRun {
-        active: Arc::new(AtomicBool::new(true)),
-        peers: Peers::default(),
-        error: Arc::new(Mutex::new(None)),
-        changed: Arc::new(move || {
-            let _ = event_app.emit("push-changed", ());
-        }),
-    };
-    run.select(targets);
-    let suppression = Arc::clone(&state.clipboard_suppression);
-    let logs = Arc::clone(&state.logs);
-    let active = Arc::clone(&run.active);
-    let peers = Arc::clone(&run.peers);
-    let error = Arc::clone(&run.error);
-    *current = Some(run);
-    drop(current);
-    thread::spawn(move || {
-        observe_clipboard(baseline, active, peers, suppression, app, logs, error)
-    });
+    let config = AppConfig::update(|config| {
+        let targets = selected_targets(targets, &config.send_targets)?;
+        if targets.is_empty() {
+            return Err("请先勾选接收设备。".into());
+        }
+        config.selected_send_targets = targets;
+        config.resume_push = true;
+        Ok(())
+    })?;
+    state
+        .push
+        .start(config.selected_send_targets, app, state.inner())?;
     Ok(state.push.snapshot())
 }
 
@@ -154,13 +177,13 @@ pub(crate) fn set_push_targets(
     state: State<AppState>,
 ) -> Result<PushSnapshot, String> {
     let _operation = state.manual_send.try_operation()?;
-    let targets = selected_targets(targets)?;
-    {
-        let current = state.push.run.lock().unwrap();
-        current
-            .as_ref()
-            .ok_or("请先开启自动推送。")?
-            .select(targets);
+    require_manual_sender(state.inner())?;
+    let config = AppConfig::update(|config| {
+        config.selected_send_targets = selected_targets(targets, &config.send_targets)?;
+        Ok(())
+    })?;
+    if let Some(run) = state.push.run.lock().unwrap().as_ref() {
+        run.select(config.selected_send_targets);
     }
     Ok(state.push.snapshot())
 }
@@ -171,6 +194,10 @@ pub(crate) fn pause_push(
     app: tauri::AppHandle,
 ) -> Result<PushSnapshot, String> {
     let _operation = state.manual_send.try_operation()?;
+    AppConfig::update(|config| {
+        config.resume_push = false;
+        Ok(())
+    })?;
     state.push.pause(&app);
     Ok(state.push.snapshot())
 }

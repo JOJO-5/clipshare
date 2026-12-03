@@ -13,10 +13,11 @@ export type PushPeer = {
 export type PushSnapshot = {
   active: boolean
   peers: PushPeer[]
+  selected_targets: SendTarget[]
   error: string | null
 }
 
-const idle: PushSnapshot = { active: false, peers: [], error: null }
+const idle: PushSnapshot = { active: false, peers: [], selected_targets: [], error: null }
 
 export function usePush() {
   const [state, setState] = useState(idle)

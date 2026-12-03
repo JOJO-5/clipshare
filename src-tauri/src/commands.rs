@@ -148,10 +148,21 @@ pub fn save_config(
     window: tauri::Window,
     state: State<AppState>,
 ) -> Result<(), String> {
-    set_autostart(config.autostart)?;
-    config.save()?;
+    let config = AppConfig::update(|saved| {
+        set_autostart(config.autostart)?;
+        *saved = config;
+        Ok(())
+    })?;
+    apply_runtime_preferences(window, state.inner(), config)
+}
+
+fn apply_runtime_preferences(
+    window: tauri::Window,
+    state: &AppState,
+    config: AppConfig,
+) -> Result<(), String> {
     state.minimize_to_tray.store(config.minimize_to_tray, Ordering::Relaxed);
-    restart_wechat_monitor(window, state.inner(), config)
+    restart_wechat_monitor(window, state, config)
 }
 
 #[command]
@@ -160,14 +171,21 @@ pub fn save_preferences(
     window: tauri::Window,
     state: State<AppState>,
 ) -> Result<AppConfig, String> {
-    let saved = AppConfig::load();
-    config.role = saved.role;
-    config.port = saved.port;
-    config.target_ip = saved.target_ip;
-    config.target_port = saved.target_port;
-    config.max_file_size = saved.max_file_size;
-    config.send_targets = saved.send_targets;
-    save_config(config.clone(), window, state)?;
+    let config = AppConfig::update(|saved| {
+        config.role = saved.role.clone();
+        config.port = saved.port;
+        config.target_ip = saved.target_ip.clone();
+        config.target_port = saved.target_port;
+        config.max_file_size = saved.max_file_size;
+        config.send_targets.clone_from(&saved.send_targets);
+        config.selected_send_targets.clone_from(&saved.selected_send_targets);
+        config.resume_connection = saved.resume_connection;
+        config.resume_push = saved.resume_push;
+        set_autostart(config.autostart)?;
+        *saved = config;
+        Ok(())
+    })?;
+    apply_runtime_preferences(window, state.inner(), config.clone())?;
     Ok(config)
 }
 
@@ -177,9 +195,10 @@ pub fn set_wechat_monitor_enabled(
     window: tauri::Window,
     state: State<AppState>,
 ) -> Result<(), String> {
-    let mut config = AppConfig::load();
-    config.wechat_enabled = enabled;
-    config.save()?;
+    let config = AppConfig::update(|config| {
+        config.wechat_enabled = enabled;
+        Ok(())
+    })?;
     if enabled {
         start_wechat_monitor_with_config(window, state.inner(), config)
     } else {
@@ -236,9 +255,7 @@ pub fn start_server(
     state: State<AppState>,
 ) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let mut config = AppConfig::load();
-    config.remember_server_connection(port)?;
-    config.save()?;
+    let config = AppConfig::update(|config| config.remember_server_connection(port))?;
     state.push.pause(window.app_handle());
     state.network.lock().unwrap().set_config(config);
     start_listening_with_state(port, false, window.app_handle().clone(), state.inner())
@@ -247,9 +264,7 @@ pub fn start_server(
 #[command]
 pub fn start_receiver(port: u16, window: tauri::Window, state: State<AppState>) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let mut config = AppConfig::load();
-    config.remember_receiver_connection(port)?;
-    config.save()?;
+    let config = AppConfig::update(|config| config.remember_receiver_connection(port))?;
     state.push.pause(window.app_handle());
     state.network.lock().unwrap().set_config(config);
     start_listening_with_state(port, true, window.app_handle().clone(), state.inner())
@@ -285,9 +300,7 @@ pub fn connect_to_server(
     state: State<AppState>,
 ) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let mut config = AppConfig::load();
-    config.remember_client_connection(&ip, port)?;
-    config.save()?;
+    let config = AppConfig::update(|config| config.remember_client_connection(&ip, port))?;
     state.push.pause(window.app_handle());
     state.network.lock().unwrap().set_config(config);
     connect_to_server_with_state(&ip, port, window.app_handle().clone(), state.inner())
@@ -316,7 +329,7 @@ pub fn restore_saved_connection(
             .lock()
             .map_err(|_| "Network state is unavailable".to_string())?;
         network.set_config(config.clone());
-        if network.get_status() != ConnectionStatus::Disconnected {
+        if network.get_status() != ConnectionStatus::Disconnected || network.manual_sender_ready() {
             return Ok(());
         }
     }
@@ -324,10 +337,14 @@ pub fn restore_saved_connection(
     match config.startup_connection()? {
         StartupConnection::Server { port } => start_listening_with_state(port, false, app_handle, state),
         StartupConnection::Receiver { port } => start_listening_with_state(port, true, app_handle, state),
-        StartupConnection::Sender => {
+        StartupConnection::Sender { auto_push } => {
             state.network.lock().unwrap().enter_manual_sender();
+            if let Some(targets) = auto_push {
+                state.push.start(targets, app_handle, state)?;
+            }
             Ok(())
         }
+        StartupConnection::Disconnected => Ok(()),
         StartupConnection::Client { ip, port } => {
             connect_to_server_with_state(&ip, port, app_handle, state)
         }
@@ -360,6 +377,11 @@ fn install_network_status_logger(
 #[command]
 pub fn disconnect(state: State<AppState>, app: tauri::AppHandle) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
+    AppConfig::update(|config| {
+        config.resume_connection = false;
+        config.resume_push = false;
+        Ok(())
+    })?;
     state.push.pause(&app);
     state.network.lock().unwrap().disconnect();
     Ok(())

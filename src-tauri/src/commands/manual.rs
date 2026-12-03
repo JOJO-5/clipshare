@@ -69,17 +69,19 @@ pub(crate) fn save_send_targets(
     app: tauri::AppHandle,
 ) -> Result<Vec<SavedTarget>, String> {
     let _operation = state.manual_send.try_operation()?;
-    let mut config = AppConfig::load();
     let addresses = normalize_targets(targets.iter().map(|saved| saved.target.clone()).collect())?;
-    config.send_targets = addresses
-        .into_iter()
-        .zip(targets)
-        .map(|(target, saved)| SavedTarget {
-            target,
-            name: saved.name.trim().chars().take(32).collect(),
-        })
-        .collect();
-    config.save()?;
+    let config = AppConfig::update(|config| {
+        config.send_targets = addresses
+            .into_iter()
+            .zip(targets)
+            .map(|(target, saved)| SavedTarget {
+                target,
+                name: saved.name.trim().chars().take(32).collect(),
+            })
+            .collect();
+        config.selected_send_targets = config.remembered_send_targets();
+        Ok(())
+    })?;
     state.push.retain_saved(&config.send_targets, &app);
     let mut last = state.manual_send.last.lock().unwrap();
     if let Some(batch) = last.as_mut() {
@@ -99,9 +101,13 @@ pub(crate) fn save_send_targets(
 #[command]
 pub(crate) fn enter_manual_sender(state: State<AppState>) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let mut config = AppConfig::load();
-    config.role = "sender".into();
-    config.save()?;
+    let resume_push = state.push.active();
+    AppConfig::update(|config| {
+        config.role = "sender".into();
+        config.resume_connection = true;
+        config.resume_push = resume_push;
+        Ok(())
+    })?;
     let network = state.network.lock().unwrap();
     if !network.manual_sender_ready() {
         network.enter_manual_sender();
@@ -116,9 +122,11 @@ pub(super) fn require_manual_sender(state: &AppState) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn selected_targets(targets: Vec<SendTarget>) -> Result<Vec<SendTarget>, String> {
+pub(super) fn selected_targets(
+    targets: Vec<SendTarget>,
+    saved: &[SavedTarget],
+) -> Result<Vec<SendTarget>, String> {
     let targets = normalize_targets(targets)?;
-    let saved = AppConfig::load().send_targets;
     if targets
         .iter()
         .any(|target| !saved.iter().any(|entry| &entry.target == target))
@@ -140,7 +148,7 @@ pub(crate) async fn send_clipboard_to_devices(
     if state.push.active() {
         return Err("请先暂停自动推送。".into());
     }
-    let targets = selected_targets(targets)?;
+    let targets = selected_targets(targets, &AppConfig::load().send_targets)?;
     if targets.is_empty() {
         return Err("请勾选已保存的接收设备。".into());
     }
