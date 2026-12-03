@@ -1,12 +1,17 @@
-import { useState } from 'react'
-import { Button, Checkbox, Input, Modal } from 'antd'
-import { CloseOutlined, EditOutlined, PauseOutlined, PlayCircleOutlined, SendOutlined } from '@ant-design/icons'
+import { useEffect, useRef, useState } from 'react'
+import { Button, Checkbox, Input, Modal, Select, type InputRef } from 'antd'
+import { CloseOutlined, EditOutlined, PauseOutlined, PlayCircleOutlined, SearchOutlined, SendOutlined } from '@ant-design/icons'
 import { Channel, invoke } from '@tauri-apps/api/core'
-import { errorText, parseAddress, type SendTarget } from '../connection'
+import { displayAddress as addressOf, errorText, parseAddress, type DeviceGroup, type SendTarget } from '../connection'
 import type { PushController } from '../push'
+import { useNearby, type NearbyDevice } from '../nearby'
+import { NearbyScanStatus } from './NearbyScanStatus'
+import { NearbyDeviceCard, NearbyDeviceList } from './NearbyDeviceCard'
+import { RemoteDiscovery } from './RemoteDiscovery'
 
 interface Props {
-  initialTargets: SendTarget[]
+  initialTargets?: SendTarget[]
+  groups?: DeviceGroup[]
   push: PushController
   ready: boolean
   connectionAvailable: boolean
@@ -31,19 +36,17 @@ const deliveryStatus = {
   failed: '发送失败',
 }
 
-function addressOf(target: SendTarget) {
-  const host = target.ip.replace(/^\[|\]$/g, '')
-  return (host.includes(':') ? `[${host}]` : host) + ':' + target.port
-}
-
 const pushStatus = {
   connecting: '连接中',
   connected: '已连接',
   reconnecting: '重连中',
 }
 
-export function ManualSendPanel({ initialTargets, push, ready, connectionAvailable, busy, onBusyChange, onActivate }: Props) {
-  const [targets, setTargets] = useState(initialTargets)
+export function ManualSendPanel({ initialTargets, groups = [], push, ready, connectionAvailable, busy, onBusyChange, onActivate }: Props) {
+  const [targets, setTargets] = useState(initialTargets ?? [])
+  useEffect(() => setTargets(initialTargets ?? []), [initialTargets])
+  const [groupName, setGroupName] = useState('')
+  const [groupsOpen, setGroupsOpen] = useState(false)
   const [draft, setDraft] = useState('')
   const [name, setName] = useState('')
   const [editing, setEditing] = useState<string>()
@@ -55,11 +58,104 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
   const [removed, setRemoved] = useState<{ target: SendTarget; index: number }>()
   const [notice, setNotice] = useState('')
   const [modal, modalContext] = Modal.useModal()
+  const [nearbyOpen, setNearbyOpen] = useState(false)
+  const [pairingDevice, setPairingDevice] = useState<SendTarget>()
+  const [pairingCode, setPairingCode] = useState('')
+  const [pairingError, setPairingError] = useState('')
+  const [pairingNotice, setPairingNotice] = useState('')
+  const pairingInput = useRef<InputRef>(null)
+  const pairingHeading = useRef<HTMLElement>(null)
+  const pairingTrigger = useRef<HTMLElement>()
+  const nearby = useNearby()
+  const nearbyReceivers = nearby.devices.filter(device => device.clipboard_port)
+  const pairingAddress = pairingDevice ? addressOf(pairingDevice) : undefined
+  const pairingIsSaved = targets.some(target => target.paired && addressOf(target) === pairingAddress)
+  const validPairingCode = pairingCode.replace(/[- ]/g, '').length === 12
+
+  useEffect(() => {
+    if (!pairingAddress) return
+    if (pairingIsSaved) pairingHeading.current?.focus()
+    else pairingInput.current?.focus()
+  }, [pairingAddress, pairingIsSaved])
 
   const active = push.state.active
   const peerByAddress = new Map(push.state.peers.map(peer => [addressOf(peer.target), peer]))
   const selectedAddresses = push.state.selected_targets.map(addressOf)
   const online = push.state.peers.filter(peer => peer.phase === 'connected').length
+
+  const openNearbyDevice = (device: NearbyDevice, trigger: HTMLElement) => {
+    if (!device.clipboard_port || busy) return
+    const target = { ip: device.ip, port: device.clipboard_port, name: device.name.trim() || 'ClipShare' }
+    pairingTrigger.current = trigger
+    if (addressOf(target) === pairingAddress) {
+      if (pairingIsSaved) pairingHeading.current?.focus()
+      else pairingInput.current?.focus()
+      return
+    }
+    setPairingNotice('')
+    setPairingError('')
+    setPairingCode('')
+    setPairingDevice(target)
+  }
+
+  const closePairing = (restoreFocus: boolean) => {
+    setPairingDevice(undefined)
+    setPairingCode('')
+    setPairingError('')
+    if (restoreFocus) {
+      const trigger = pairingTrigger.current
+      requestAnimationFrame(() => trigger?.focus())
+    }
+    pairingTrigger.current = undefined
+  }
+
+  const pair = async () => {
+    if (!pairingDevice || busy || pairingIsSaved || !validPairingCode) return
+    setPairingError('')
+    onBusyChange(true)
+    try {
+      const saved = await invoke<SendTarget[]>('pair_nearby_receiver', {
+        target: pairingDevice,
+        name: pairingDevice.name ?? '',
+        code: pairingCode,
+      })
+      setTargets(saved)
+      setPairingNotice(`已配对 ${pairingDevice.name}`)
+      closePairing(true)
+      setNotice('已配对，可在搜索范围内自动找回设备地址')
+    } catch (cause) {
+      setPairingError(errorText(cause))
+    } finally {
+      onBusyChange(false)
+    }
+  }
+
+  const saveGroup = async (label: string, remove = false) => {
+    setError('')
+    onBusyChange(true)
+    try {
+      await invoke('change_device_group', {
+        name: label,
+        targets: remove ? null : targets.filter(target => selectedAddresses.includes(addressOf(target))),
+      })
+      if (!remove) setGroupsOpen(false)
+      setGroupName('')
+      setNotice(remove ? `已删除分组「${label}」` : `已保存分组「${label}」`)
+    } catch (cause) {
+      setError(errorText(cause))
+    } finally {
+      onBusyChange(false)
+    }
+  }
+
+  const toggleTemporaryPause = async () => {
+    setError('')
+    try {
+      await invoke('set_temporary_push_pause', { pause: !push.state.paused })
+    } catch (cause) {
+      setError(errorText(cause))
+    }
+  }
 
   const save = async (next: SendTarget[]) => {
     setError('')
@@ -109,7 +205,8 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
     const disconnects = peerByAddress.has(address)
     const confirmed = await modal.confirm({
       title: '移除「' + (target.name || address) + '」？',
-      content: disconnects ? '将断开这台设备，并从已保存的接收设备中移除。' : '将从已保存的接收设备中移除。',
+      content: target.paired ? '将解除配对并移除设备。再次添加时可以重新配对。'
+        : disconnects ? '将断开这台设备，并从已保存的接收设备中移除。' : '将从已保存的接收设备中移除。',
       okText: disconnects ? '移除并断开' : '移除设备',
       okButtonProps: { danger: true },
       cancelText: '取消',
@@ -119,7 +216,7 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
 
     if (await save(targets.filter(item => item !== target))) {
       if (editing === address) clearDraft()
-      setRemoved({ target, index: targets.indexOf(target) })
+      setRemoved(target.paired ? undefined : { target, index: targets.indexOf(target) })
       setNotice('已移除 ' + (target.name || address))
     }
   }
@@ -207,10 +304,114 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
   return (
     <section className="manual-send-panel" aria-labelledby="send-heading">
       {modalContext}
+      <Modal className="nearby-dialog" open={nearbyOpen} title="附近接收设备" onCancel={() => {
+        if (busy) return
+        setNearbyOpen(false)
+        closePairing(false)
+        setPairingNotice('')
+      }} footer={null}>
+        <div className="nearby-toolbar">
+          <RemoteDiscovery nearby={nearby} disabled={busy} />
+          <Button size="small" disabled={nearby.scanning || busy} onClick={() => {
+            setPairingNotice('')
+            void nearby.scan()
+          }}>重新搜索</Button>
+        </div>
+        <NearbyScanStatus scanning={nearby.scanning} error={nearby.error} devices={nearbyReceivers}
+          empty={!nearbyReceivers.length ? '没有找到接收设备，可以手动输入地址。' : ''}
+          actionHint="点击圆泡查看或配对"
+          getAction={device => {
+            const address = `${device.ip}:${device.clipboard_port}`
+            const paired = targets.some(target => target.paired && addressOf(target) === address)
+            const label = device.name.trim() || 'ClipShare'
+            return {
+              label: paired ? `查看 ${label}，已配对` : `配对 ${label}`,
+              selected: pairingAddress === address,
+              paired,
+              disabled: busy,
+              onActivate: button => openNearbyDevice(device, button),
+            }
+          }} />
+        {pairingDevice && (
+          <section className="nearby-pairing" aria-label={pairingIsSaved ? '已配对设备' : '设备配对'}>
+            <div className="nearby-pairing-heading">
+              <strong ref={pairingHeading} tabIndex={-1}>
+                {pairingIsSaved ? `${pairingDevice.name} · 已配对` : `配对 ${pairingDevice.name}`}
+              </strong>
+              <Button size="small" type="text" disabled={busy} onClick={() => closePairing(true)}>
+                {pairingIsSaved ? '收起' : '取消'}
+              </Button>
+            </div>
+            {pairingIsSaved ? <p className="hint nearby-pairing-address">{pairingAddress}</p> : (
+              <>
+                <p className="hint">在接收设备的「多设备接收」页生成配对码。</p>
+                <div className="send-group-form">
+                  <Input ref={pairingInput} aria-label="配对码" placeholder="XXXX-XXXX-XXXX" maxLength={14} value={pairingCode}
+                    autoComplete="off" spellCheck={false} disabled={busy}
+                    onChange={event => setPairingCode(event.target.value.toUpperCase())} onPressEnter={() => void pair()} />
+                  <Button type="primary" loading={busy} disabled={!validPairingCode}
+                    onClick={() => void pair()}>确认配对</Button>
+                </div>
+                {pairingError && <p role="alert" className="action-error">{pairingError}</p>}
+              </>
+            )}
+          </section>
+        )}
+        {pairingNotice && <p role="status" className="nearby-pairing-notice">{pairingNotice}</p>}
+        <NearbyDeviceList count={nearbyReceivers.length}>
+          {nearbyReceivers.map(device => {
+            const address = device.ip + ':' + device.clipboard_port
+            const saved = targets.find(target => addressOf(target) === address)
+            return <NearbyDeviceCard key={address} name={device.name.trim() || 'ClipShare'} address={address}
+              status={saved?.paired ? '已配对' : saved ? '已添加' : undefined}
+              disabled={Boolean(saved) || busy} onChoose={() => {
+                setEditing(undefined)
+                setDraft(address)
+                setName(Array.from(device.name).slice(0, 32).join(''))
+                setError('')
+                setNearbyOpen(false)
+              }}
+              pairDisabled={busy} onPair={saved?.paired ? undefined : event => openNearbyDevice(device, event.currentTarget)} />
+          })}
+        </NearbyDeviceList>
+      </Modal>
       <div className="send-panel-heading">
         <h3 id="send-heading">接收设备</h3>
-        {active && <span className="send-online" data-online={online > 0}>{online}/{selectedAddresses.length} 台已连接</span>}
+        <div className="nearby-heading">
+          {active && <span className="send-online" data-online={online > 0}>{online}/{selectedAddresses.length} 台已连接</span>}
+          <Button size="small" icon={<SearchOutlined aria-hidden="true" />} disabled={busy} onClick={() => {
+            setNearbyOpen(true)
+            void nearby.scan()
+          }}>附近设备</Button>
+          <Button size="small" disabled={busy || !targets.length} onClick={() => setGroupsOpen(true)}>管理分组</Button>
+        </div>
       </div>
+      {groups.length > 0 && (
+        <Select className="send-group-picker" aria-label="选择设备分组" value={undefined} virtual={false}
+          placeholder="按分组勾选接收设备" disabled={busy}
+          options={groups.map(group => ({ value: group.name, label: `${group.name} · ${group.targets.length} 台` }))}
+          onChange={name => {
+            const group = groups.find(group => group.name === name)
+            if (group) void changePush('set_push_targets', group.targets.map(addressOf))
+          }}
+        />
+      )}
+      <Modal open={groupsOpen} title="设备分组" onCancel={() => setGroupsOpen(false)} footer={null}>
+        <p className="hint">把当前勾选的设备保存为一组，也可以从托盘直接发送给这一组。</p>
+        <div className="send-group-form">
+          <Input maxLength={32} value={groupName} placeholder="例如：办公室" aria-label="分组名称"
+            onChange={event => setGroupName(event.target.value)} />
+          <Button type="primary" disabled={busy || !groupName.trim() || !selectedAddresses.length}
+            onClick={() => void saveGroup(groupName)}>
+            {groups.some(group => group.name === groupName.trim()) ? '更新同名分组' : '保存当前勾选'}
+          </Button>
+        </div>
+        {groups.map(group => <div className="send-group-form" key={group.name}>
+          <span>{group.name} · {group.targets.length} 台</span>
+          <Button size="small" disabled={busy} onClick={() => void saveGroup(group.name, true)}>删除分组</Button>
+        </div>)}
+        {error && <p role="alert" className="action-error">{error}</p>}
+      </Modal>
       <div className="send-address-form">
         <Input
           className="send-name-input"
@@ -254,6 +455,7 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
                 >
                   {target.name && <span className="send-target-name" title={target.name}>{target.name}</span>}
                   <span className="send-target-address" data-named={Boolean(target.name)} title={address}>{address}</span>
+                  {target.paired && <span className="send-status">已配对</span>}
                 </Checkbox>
                 <div className="send-target-actions">
                   <span aria-live="polite">
@@ -302,13 +504,18 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
       )}
       <div className="send-actions">
         <span className="hint" aria-live="polite">
-          {active ? '勾选的设备会接收新复制的内容' : `${paused ? '已暂停 · ' : ''}已选 ${selectedAddresses.length} 台${report ? ` · 上次发送 ${report.label}` : ''}`}
+          {active ? (push.state.paused ? '临时暂停中 · 连接保留，复制内容不会补发' : '勾选的设备会接收新复制的内容') : `${paused ? '已暂停 · ' : ''}已选 ${selectedAddresses.length} 台${report ? ` · 上次发送 ${report.label}` : ''}`}
         </span>
         <div className="send-controls">
           {active ? (
-            <Button icon={<PauseOutlined aria-hidden="true" />} disabled={busy} onClick={() => void changePush('pause_push')}>
-              暂停推送
-            </Button>
+            <>
+              <Button disabled={busy} onClick={() => void toggleTemporaryPause()}>
+                {push.state.paused ? '立即恢复' : '暂停 10 分钟'}
+              </Button>
+              <Button icon={<PauseOutlined aria-hidden="true" />} disabled={busy} onClick={() => void changePush('pause_push')}>
+                停止推送
+              </Button>
+            </>
           ) : (
             <>
               <Button icon={<SendOutlined aria-hidden="true" />} disabled={busy || !selectedAddresses.length} onClick={() => void send()}>

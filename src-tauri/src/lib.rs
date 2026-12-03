@@ -4,7 +4,10 @@ pub mod config;
 pub mod autostart;
 pub mod logger;
 pub mod network;
+mod nearby;
 pub mod protocol;
+mod quick_transfer;
+mod tray;
 mod updates;
 pub mod wechat;
 pub mod wechat_monitor;
@@ -17,7 +20,6 @@ use std::sync::atomic::Ordering;
 use tauri::{
     Manager,
     WindowEvent,
-    menu::{Menu, MenuItem},
     tray::{TrayIconBuilder, MouseButton, MouseButtonState},
     image::Image,
 };
@@ -45,6 +47,8 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_shell::init())
         .manage(AppState::default())
+        .manage(quick_transfer::QuickTransferState::default())
+        .manage(nearby::pairing::PairingState::default())
         .invoke_handler(tauri::generate_handler![
             get_config,
             save_config,
@@ -52,8 +56,18 @@ pub fn run() {
             get_connection_status,
             get_connection_info,
             get_local_addresses,
+            nearby::find_nearby_devices,
+            nearby::pairing::create_pairing_code,
+            nearby::pairing::pair_nearby_receiver,
+            quick_transfer::get_quick_transfer,
+            quick_transfer::set_quick_receiving,
+            quick_transfer::decide_quick_transfer,
+            quick_transfer::send_quick_file,
+            quick_transfer::cancel_quick_send,
+            quick_transfer::open_quick_folder,
             copy_local_text,
             copy_received_clipboard,
+            commands::received::reveal_received_file,
             updates::get_update_info,
             updates::open_release_downloads,
             #[cfg(windows)]
@@ -64,12 +78,15 @@ pub fn run() {
             start_receiver,
             commands::manual::enter_manual_sender,
             commands::manual::save_send_targets,
+            commands::manual::change_device_group,
             commands::manual::send_clipboard_to_devices,
             commands::manual::retry_send_to_device,
+            commands::manual::get_retryable_batch,
             commands::push::get_push_state,
             commands::push::start_push,
             commands::push::set_push_targets,
             commands::push::pause_push,
+            commands::push::set_temporary_push_pause,
             connect_to_server,
             disconnect,
             send_text,
@@ -82,33 +99,19 @@ pub fn run() {
             set_wechat_monitor_enabled,
         ])
         .setup(move |app| {
-            // Build tray icon menu
-            let show_item = MenuItem::with_id(app, "show", "打开主界面", true, None::<&str>)?;
-            let quit_item = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &quit_item])?;
+            let menu = tray::menu(app.handle())?;
 
             // Load icon
             let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))
                 .unwrap_or_else(|_| Image::from_bytes(&[]).unwrap());
 
             // Create tray icon
-            let _tray = TrayIconBuilder::new()
+            let _tray = TrayIconBuilder::with_id(tray::ID)
                 .icon(icon)
                 .menu(&menu)
                 .tooltip("ClipShare 剪贴板共享")
                 .on_menu_event(|app, event| {
-                    match event.id.as_ref() {
-                        "show" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
-                            }
-                        }
-                        "quit" => {
-                            app.exit(0);
-                        }
-                        _ => {}
-                    }
+                    tray::handle(app, event.id.as_ref());
                 })
                 .on_tray_icon_event(|tray, event| {
                     if let tauri::tray::TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
@@ -135,6 +138,7 @@ pub fn run() {
                 entry.write_to_file().ok();
                 state.logs.lock().unwrap().push(entry);
             }
+            nearby::start(app.handle().clone());
 
             Ok(())
         })

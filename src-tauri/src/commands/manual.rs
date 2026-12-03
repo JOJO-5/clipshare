@@ -7,7 +7,7 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 
 use crate::clipboard::read_current_clipboard;
-use crate::config::{SavedTarget, SendTarget, MAX_SEND_TARGETS};
+use crate::config::{DeviceGroup, PairedReceiver, SavedTarget, SendTarget, MAX_SEND_TARGETS};
 use crate::network::{
     manual::{send_frames, Delivery, DeliveryState, SendFrame},
     MAX_MESSAGE_SIZE,
@@ -30,10 +30,88 @@ impl ManualSendState {
     }
 }
 
+pub(crate) fn lock_operation(state: &AppState) -> Result<tokio::sync::MutexGuard<'_, ()>, String> {
+    state.manual_send.try_operation()
+}
+
+pub(crate) fn remember_pair(app: &tauri::AppHandle, pair: PairedReceiver, name: &str) -> Result<Vec<SavedTarget>, String> {
+    let target = pair.target.clone();
+    let config = AppConfig::update(|config| {
+        if let Some(existing) = config.paired_receivers.iter().find(|peer| peer.device_id == pair.device_id) {
+            let previous = existing.target.clone();
+            if previous != target {
+                if config.send_targets.iter().any(|saved| saved.target == target) {
+                    return Err("新地址与已保存的另一台设备冲突。".into());
+                }
+                config.replace_paired_address(&previous, &target);
+            }
+        }
+        if let Some(saved) = config.send_targets.iter_mut().find(|saved| saved.target == target) {
+            saved.paired = true;
+        } else {
+            if config.send_targets.len() >= MAX_SEND_TARGETS {
+                return Err(format!("最多保存 {MAX_SEND_TARGETS} 个接收地址。"));
+            }
+            config.send_targets.push(SavedTarget {
+                target: target.clone(), name: name.trim().chars().take(32).collect(), paired: true,
+            });
+        }
+        config.paired_receivers.retain(|peer| peer.target != target);
+        config.paired_receivers.push(pair);
+        Ok(())
+    })?;
+    update_paired_devices(app, &config, Some(&target));
+    Ok(config.send_targets)
+}
+
+pub(crate) fn move_paired_receiver(
+    app: &tauri::AppHandle,
+    expected: &PairedReceiver,
+    target: SendTarget,
+) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let _operation = lock_operation(&state)?;
+    let config = AppConfig::update(|config| {
+        if !config.paired_receivers.iter().any(|peer|
+            peer.target == expected.target && peer.device_id == expected.device_id && peer.key.id == expected.key.id
+        ) || config.send_targets.iter().any(|saved| saved.target == target) {
+            return Err("设备列表已变更。".into());
+        }
+        config.replace_paired_address(&expected.target, &target);
+        Ok(())
+    })?;
+    update_paired_devices(app, &config, None);
+    Ok(())
+}
+
+fn update_paired_devices(app: &tauri::AppHandle, config: &AppConfig, reset: Option<&SendTarget>) {
+    let state = app.state::<AppState>();
+    state.push.refresh_targets(config, reset);
+    crate::tray::refresh(app);
+    let _ = app.emit("saved-devices-changed", ());
+    let _ = app.emit("push-changed", ());
+}
+
 struct ManualBatch {
     id: u64,
     payload: Arc<PreparedClipboard>,
     retry_from: HashMap<SendTarget, usize>,
+}
+
+#[derive(Serialize)]
+pub(crate) struct RetryableBatch {
+    batch_id: u64,
+    targets: Vec<SendTarget>,
+}
+
+#[command]
+pub(crate) fn get_retryable_batch(state: State<AppState>) -> Option<RetryableBatch> {
+    let last = state.manual_send.last.lock().unwrap();
+    let batch = last.as_ref()?;
+    Some(RetryableBatch {
+        batch_id: batch.id,
+        targets: batch.retry_from.keys().cloned().collect(),
+    })
 }
 
 pub(super) struct PreparedClipboard {
@@ -75,13 +153,21 @@ pub(crate) fn save_send_targets(
             .into_iter()
             .zip(targets)
             .map(|(target, saved)| SavedTarget {
+                paired: config.paired_receivers.iter().any(|paired| paired.target == target),
                 target,
                 name: saved.name.trim().chars().take(32).collect(),
             })
             .collect();
+        config.paired_receivers.retain(|paired| config.send_targets.iter().any(|saved| saved.target == paired.target));
         config.selected_send_targets = config.remembered_send_targets();
+        for group in &mut config.device_groups {
+            group.targets.retain(|target| config.send_targets.iter().any(|saved| saved.target == *target));
+        }
+        config.device_groups.retain(|group| !group.targets.is_empty());
         Ok(())
     })?;
+    crate::tray::refresh(&app);
+    let _ = app.emit("saved-devices-changed", ());
     state.push.retain_saved(&config.send_targets, &app);
     let mut last = state.manual_send.last.lock().unwrap();
     if let Some(batch) = last.as_mut() {
@@ -96,6 +182,44 @@ pub(crate) fn save_send_targets(
         }
     }
     Ok(config.send_targets)
+}
+
+#[command]
+pub(crate) fn change_device_group(
+    name: String,
+    targets: Option<Vec<SendTarget>>,
+    state: State<AppState>,
+    app: tauri::AppHandle,
+) -> Result<Vec<DeviceGroup>, String> {
+    let name: String = name.trim().chars().take(32).collect();
+    if name.is_empty() || name.chars().any(char::is_control) {
+        return Err("请输入分组名称。".into());
+    }
+    let _operation = state.manual_send.try_operation()?;
+    let config = AppConfig::update(|config| {
+        let index = config.device_groups.iter().position(|group| group.name == name);
+        if let Some(targets) = targets {
+            let targets = selected_targets(targets, &config.send_targets)?;
+            if targets.is_empty() {
+                return Err("请先勾选分组里的设备。".into());
+            }
+            let group = DeviceGroup { name, targets };
+            if let Some(index) = index {
+                config.device_groups[index] = group;
+            } else {
+                if config.device_groups.len() >= MAX_SEND_TARGETS {
+                    return Err(format!("最多保存 {MAX_SEND_TARGETS} 个分组。"));
+                }
+                config.device_groups.push(group);
+            }
+        } else if let Some(index) = index {
+            config.device_groups.remove(index);
+        }
+        Ok(())
+    })?;
+    crate::tray::refresh(&app);
+    let _ = app.emit("saved-devices-changed", ());
+    Ok(config.device_groups)
 }
 
 #[command]
@@ -143,10 +267,19 @@ pub(crate) async fn send_clipboard_to_devices(
     app: tauri::AppHandle,
     state: State<'_, AppState>,
 ) -> Result<SendReport, String> {
+    send_once(targets, Some(progress), &app, &state).await
+}
+
+pub(crate) async fn send_once(
+    targets: Vec<SendTarget>,
+    progress: Option<Channel<Delivery>>,
+    app: &tauri::AppHandle,
+    state: &AppState,
+) -> Result<SendReport, String> {
     let _operation = state.manual_send.try_operation()?;
-    require_manual_sender(state.inner())?;
-    if state.push.active() {
-        return Err("请先暂停自动推送。".into());
+    require_manual_sender(state)?;
+    if progress.is_some() && state.push.active() {
+        return Err("请先停止自动推送。".into());
     }
     let targets = selected_targets(targets, &AppConfig::load().send_targets)?;
     if targets.is_empty() {
@@ -161,7 +294,7 @@ pub(crate) async fn send_clipboard_to_devices(
                 .map(|target| {
                     let frames = &payload.frames;
                     let progress = &progress;
-                    scope.spawn(move || deliver(target, frames, 0, progress))
+                    scope.spawn(move || deliver(target, frames, 0, progress.as_ref()))
                 })
                 .collect();
             workers
@@ -175,10 +308,8 @@ pub(crate) async fn send_clipboard_to_devices(
     .map_err(|_| "发送任务意外中断。")??;
 
     let batch_id = state.manual_send.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    for delivery in &deliveries {
-        record_delivery(&app, &state.logs, &payload.label, &payload.frames, delivery);
-    }
-    let label = payload.label.clone();
+    let log_batch = format!("manual-{batch_id}");
+    let payload = Arc::new(payload);
     let retry_from: HashMap<_, _> = deliveries
         .iter()
         .filter(|delivery| delivery.state != DeliveryState::Sent)
@@ -186,12 +317,15 @@ pub(crate) async fn send_clipboard_to_devices(
         .collect();
     *state.manual_send.last.lock().unwrap() = (!retry_from.is_empty()).then(|| ManualBatch {
         id: batch_id,
-        payload: Arc::new(payload),
+        payload: Arc::clone(&payload),
         retry_from,
     });
+    for delivery in &deliveries {
+        record_delivery(app, &state.logs, &payload.label, &payload.frames, delivery, &log_batch);
+    }
     Ok(SendReport {
         batch_id,
-        label,
+        label: payload.label.clone(),
         deliveries,
     })
 }
@@ -208,7 +342,7 @@ pub(crate) async fn retry_send_to_device(
     require_manual_sender(state.inner())?;
     let target = target.normalized()?;
     if state.push.active() {
-        return Err("请先暂停自动推送。".into());
+        return Err("请先停止自动推送。".into());
     }
     if !AppConfig::load()
         .send_targets
@@ -231,18 +365,10 @@ pub(crate) async fn retry_send_to_device(
     };
 
     let (delivery, payload) = tauri::async_runtime::spawn_blocking(move || {
-        (deliver(target, &payload.frames, start, &progress), payload)
+        (deliver(target, &payload.frames, start, Some(&progress)), payload)
     })
     .await
     .map_err(|_| "重试任务意外中断。")?;
-    record_delivery(
-        &app,
-        &state.logs,
-        &payload.label,
-        &payload.frames,
-        &delivery,
-    );
-
     let mut last = state.manual_send.last.lock().unwrap();
     if let Some(batch) = last.as_mut() {
         if delivery.state == DeliveryState::Sent {
@@ -256,6 +382,15 @@ pub(crate) async fn retry_send_to_device(
             *last = None;
         }
     }
+    drop(last);
+    record_delivery(
+        &app,
+        &state.logs,
+        &payload.label,
+        &payload.frames,
+        &delivery,
+        &format!("manual-{batch_id}"),
+    );
     Ok(delivery)
 }
 
@@ -263,10 +398,12 @@ fn deliver(
     target: SendTarget,
     frames: &[SendFrame],
     start: usize,
-    progress: &Channel<Delivery>,
+    progress: Option<&Channel<Delivery>>,
 ) -> Delivery {
     let delivery = send_frames(target, frames, start);
-    let _ = progress.send(delivery.clone());
+    if let Some(progress) = progress {
+        let _ = progress.send(delivery.clone());
+    }
     delivery
 }
 
@@ -276,6 +413,7 @@ pub(super) fn record_delivery(
     label: &str,
     frames: &[SendFrame],
     delivery: &Delivery,
+    batch: &str,
 ) {
     let mut entry = if delivery.state == DeliveryState::Sent {
         let data_type = match frames[0].kind {
@@ -289,6 +427,7 @@ pub(super) fn record_delivery(
         LogEntry::error(delivery.detail.as_deref().unwrap_or("发送失败。"))
     };
     entry.destination = Some(delivery.target.to_string());
+    entry.batch = Some(batch.into());
     entry.write_to_file().ok();
     logs.lock().unwrap().push(entry.clone());
     let _ = app.emit("clipboard-changed", &entry);

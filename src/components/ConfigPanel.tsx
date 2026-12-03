@@ -7,6 +7,7 @@ import { ConnectionHero, type TransferPulse } from './ConnectionHero'
 import type { ConnectionPresentation } from './StatusIndicator'
 import type { PushController } from '../push'
 import { ManualSendPanel } from './ManualSendPanel'
+import { PairingCode } from './PairingCode'
 
 interface Props {
   config: Config
@@ -169,7 +170,8 @@ export function ConfigPanel({ config, connection, connectionStatus, push, lastTr
 
         <div hidden={role !== 'sender'}>
           <ManualSendPanel
-            initialTargets={config.send_targets ?? []}
+            initialTargets={config.send_targets}
+            groups={config.device_groups}
             push={push}
             ready={manualReady}
             connectionAvailable={connection !== null}
@@ -181,7 +183,10 @@ export function ConfigPanel({ config, connection, connectionStatus, push, lastTr
 
         {listens ? (
           <div className="address-card">
-            <div className="address-heading">本机连接地址</div>
+            <div className="nearby-heading">
+              <div className="address-heading">本机连接地址</div>
+              {role === 'receiver' && listener?.role === 'receiver' && <PairingCode />}
+            </div>
             <div className="address-row">
               {addresses && addresses.length > 1 ? (
                 <Select

@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::{command, Emitter, Manager, State};
 
-mod received;
+pub(crate) mod received;
 use received::{IncomingClipboard, ReceiveHistory};
 pub(crate) mod manual;
 pub(crate) mod push;
@@ -112,7 +112,7 @@ pub struct AppState {
     pub clipboard_suppression: Arc<ClipboardSuppression>,
     receive_history: Arc<Mutex<ReceiveHistory>>,
     manual_send: manual::ManualSendState,
-    push: push::PushState,
+    pub(crate) push: push::PushState,
     pub minimize_to_tray: AtomicBool,
     pub wechat_monitor: Mutex<Option<WeChatMonitor>>,
     wechat_refresh: Mutex<()>,
@@ -160,7 +160,7 @@ impl AppState {
 
 #[command]
 pub fn get_config() -> AppConfig {
-    AppConfig::load()
+    AppConfig::load().for_frontend()
 }
 
 #[command]
@@ -181,6 +181,12 @@ async fn write_preferences(
     tauri::async_runtime::spawn_blocking(move || {
         let mut update_monitor = false;
         let config = AppConfig::update(|saved| {
+            config.device_groups.clone_from(&saved.device_groups);
+            config.remote_discovery.clone_from(&saved.remote_discovery);
+            config.last_quick_target = saved.last_quick_target;
+            config.discovery_id = saved.discovery_id;
+            config.paired_receivers.clone_from(&saved.paired_receivers);
+            config.pairing_keys.clone_from(&saved.pairing_keys);
             if preserve_connection {
                 config.role = saved.role.clone();
                 config.port = saved.port;
@@ -206,7 +212,7 @@ async fn write_preferences(
         if update_monitor {
             refresh_wechat_in_background(window);
         }
-        Ok(config)
+        Ok(config.for_frontend())
     })
     .await
     .map_err(|error| error.to_string())?

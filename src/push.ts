@@ -15,6 +15,7 @@ export type PushSnapshot = {
   peers: PushPeer[]
   selected_targets: SendTarget[]
   error: string | null
+  paused?: boolean
 }
 
 const idle: PushSnapshot = { active: false, peers: [], selected_targets: [], error: null }

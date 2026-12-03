@@ -38,6 +38,11 @@ pub(crate) fn send_frames(target: SendTarget, frames: &[SendFrame], start: usize
         detail: None,
         reconnect: false,
     };
+    if let Err(error) = crate::nearby::pairing::verify_saved_endpoint(&result.target) {
+        result.state = DeliveryState::Offline;
+        result.detail = Some(error.to_string());
+        return result;
+    }
     let mut stream =
         match NetworkManager::connect_with_timeout(&result.target.ip, result.target.port) {
             Ok(stream) => stream,

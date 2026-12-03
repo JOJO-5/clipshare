@@ -6,11 +6,13 @@ use std::io::{BufWriter, Write};
 use std::net::IpAddr;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_LOG_ENTRIES: usize = 500;
 const MAX_LOG_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_PREVIEW_BYTES: usize = 4096;
 static LOG_DATE: Mutex<Option<NaiveDate>> = Mutex::new(None);
+static NEXT_FILE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Default)]
 pub struct RecentLogs(VecDeque<LogEntry>);
@@ -29,6 +31,10 @@ impl RecentLogs {
 
     pub(crate) fn clear(&mut self) {
         self.0.clear();
+    }
+
+    pub(crate) fn received_file(&self, id: u64) -> Option<PathBuf> {
+        self.0.iter().find(|entry| entry.file_id == Some(id))?.file_path.clone()
     }
 }
 
@@ -60,9 +66,20 @@ pub struct LogEntry {
     pub copy_id: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oldest_copy_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<u64>,
+    #[serde(skip)]
+    file_path: Option<PathBuf>,
 }
 
 impl LogEntry {
+    pub(crate) fn set_received_file(&mut self, path: PathBuf) {
+        self.file_id = Some(NEXT_FILE_ID.fetch_add(1, Ordering::Relaxed));
+        self.file_path = Some(path);
+    }
+
     pub fn send(data_type: &str, content: &str, size: u64) -> Self {
         Self {
             time: Local::now().format("%Y-%m-%dT%H:%M:%S%.3f").to_string(),
@@ -74,6 +91,9 @@ impl LogEntry {
             destination: None,
             copy_id: None,
             oldest_copy_id: None,
+            batch: None,
+            file_id: None,
+            file_path: None,
         }
     }
 
@@ -88,6 +108,9 @@ impl LogEntry {
             destination: None,
             copy_id: None,
             oldest_copy_id: None,
+            batch: None,
+            file_id: None,
+            file_path: None,
         }
     }
 
@@ -102,6 +125,9 @@ impl LogEntry {
             destination: None,
             copy_id: None,
             oldest_copy_id: None,
+            batch: None,
+            file_id: None,
+            file_path: None,
         }
     }
 
@@ -116,6 +142,9 @@ impl LogEntry {
             destination: None,
             copy_id: None,
             oldest_copy_id: None,
+            batch: None,
+            file_id: None,
+            file_path: None,
         }
     }
 

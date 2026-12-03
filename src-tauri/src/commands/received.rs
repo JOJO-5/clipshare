@@ -158,6 +158,11 @@ impl IncomingClipboard {
     ) {
         let mut entry = LogEntry::recv(data_type, description, size);
         entry.source = source;
+        if let Some(ClipboardContent::Files(paths)) = &content {
+            if let [path] = paths.as_slice() {
+                entry.set_received_file(PathBuf::from(path));
+            }
+        }
         entry.write_to_file().ok();
         if source.is_some() {
             entry.copy_id = content.and_then(|content| history.insert(content));
@@ -166,6 +171,41 @@ impl IncomingClipboard {
         self.logs.lock().unwrap().push(entry.clone());
         let _ = self.app.emit("clipboard-received", &entry);
     }
+}
+
+#[command]
+pub(crate) fn reveal_received_file(
+    id: u64,
+    app: tauri::AppHandle,
+    state: State<AppState>,
+) -> Result<(), String> {
+    let path = state.logs.lock().unwrap().received_file(id)
+        .filter(|path| path.is_file())
+        .ok_or("文件已被移动、清理或超出近期记录范围。")?;
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        let _ = app;
+        std::process::Command::new("explorer.exe")
+            .raw_arg(format!("/select,\"{}\"", path.display()))
+            .spawn()
+            .map_err(|error| error.to_string())?;
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = app;
+        std::process::Command::new("open").arg("-R").arg(&path)
+            .spawn().map_err(|error| error.to_string())?;
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        use tauri_plugin_shell::ShellExt;
+        let directory = path.parent().ok_or("找不到文件所在目录。")?;
+        #[allow(deprecated)]
+        app.shell().open(directory.to_string_lossy().as_ref(), None)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn apply_content(

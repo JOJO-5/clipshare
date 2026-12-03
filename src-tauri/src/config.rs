@@ -36,6 +36,18 @@ pub struct AppConfig {
     pub(crate) send_targets: Vec<SavedTarget>,
     #[serde(default)]
     pub(crate) selected_send_targets: Vec<SendTarget>,
+    #[serde(default)]
+    pub(crate) device_groups: Vec<DeviceGroup>,
+    #[serde(default)]
+    pub(crate) remote_discovery: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_quick_target: Option<std::net::Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) discovery_id: Option<[u8; 16]>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) paired_receivers: Vec<PairedReceiver>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) pairing_keys: Vec<PairingKey>,
     #[serde(default = "default_true")]
     pub(crate) resume_connection: bool,
     #[serde(default)]
@@ -48,6 +60,27 @@ pub(crate) struct SavedTarget {
     pub target: SendTarget,
     #[serde(default)]
     pub name: String,
+    #[serde(default)]
+    pub paired: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PairingKey {
+    pub id: [u8; 16],
+    pub secret: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct PairedReceiver {
+    pub target: SendTarget,
+    pub device_id: [u8; 16],
+    pub key: PairingKey,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct DeviceGroup {
+    pub name: String,
+    pub targets: Vec<SendTarget>,
 }
 
 pub const MAX_SEND_TARGETS: usize = 8;
@@ -133,6 +166,12 @@ impl Default for AppConfig {
             autostart: false,
             send_targets: Vec::new(),
             selected_send_targets: Vec::new(),
+            device_groups: Vec::new(),
+            remote_discovery: None,
+            last_quick_target: None,
+            discovery_id: None,
+            paired_receivers: Vec::new(),
+            pairing_keys: Vec::new(),
             resume_connection: true,
             resume_push: false,
         }
@@ -140,6 +179,33 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub(crate) fn for_frontend(mut self) -> Self {
+        self.discovery_id = None;
+        self.paired_receivers.clear();
+        self.pairing_keys.clear();
+        self
+    }
+
+    pub(crate) fn replace_paired_address(&mut self, old: &SendTarget, new: &SendTarget) {
+        for target in self.selected_send_targets.iter_mut().chain(
+            self.device_groups.iter_mut().flat_map(|group| &mut group.targets),
+        ) {
+            if target == old {
+                *target = new.clone();
+            }
+        }
+        for saved in &mut self.send_targets {
+            if saved.target == *old {
+                saved.target = new.clone();
+            }
+        }
+        for paired in &mut self.paired_receivers {
+            if paired.target == *old {
+                paired.target = new.clone();
+            }
+        }
+    }
+
     pub fn remember_server_connection(&mut self, port: u16) -> Result<(), String> {
         if port == 0 {
             return Err("Server port is invalid".to_string());
@@ -272,6 +338,31 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_paired_address_change_keeps_groups_and_selection_without_exposing_keys() {
+        let old = SendTarget { ip: "192.168.1.20".into(), port: 9527 };
+        let new = SendTarget { ip: "192.168.1.38".into(), port: 9527 };
+        let key = PairingKey { id: [1; 16], secret: [2; 32] };
+        let mut config = AppConfig {
+            send_targets: vec![SavedTarget { target: old.clone(), name: "Office".into(), paired: true }],
+            selected_send_targets: vec![old.clone()],
+            device_groups: vec![DeviceGroup { name: "Work".into(), targets: vec![old.clone()] }],
+            discovery_id: Some([3; 16]),
+            pairing_keys: vec![key.clone()],
+            paired_receivers: vec![PairedReceiver { target: old.clone(), device_id: [4; 16], key }],
+            ..AppConfig::default()
+        };
+        config.replace_paired_address(&old, &new);
+        assert_eq!(config.remembered_send_targets(), vec![new.clone()]);
+        assert_eq!(config.device_groups[0].targets, vec![new.clone()]);
+        assert_eq!(config.paired_receivers[0].target, new);
+        let public = serde_json::to_value(config.for_frontend()).unwrap();
+        assert!(public.get("paired_receivers").is_none());
+        assert!(public.get("pairing_keys").is_none());
+        assert!(public.get("discovery_id").is_none());
+        assert_eq!(public["send_targets"][0]["paired"], true);
+    }
 
     #[test]
     fn sender_restores_only_the_last_selected_saved_devices() {

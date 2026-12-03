@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Button, Modal } from 'antd'
 import { ArrowDownOutlined, ArrowUpOutlined, ExclamationOutlined, InfoOutlined, SwapOutlined } from '@ant-design/icons'
-import { invoke } from '@tauri-apps/api/core'
-import { errorText } from '../connection'
+import { Channel, invoke } from '@tauri-apps/api/core'
+import { displayAddress, errorText, type SendTarget } from '../connection'
 
 export interface LogEntry {
   time: string
@@ -14,6 +14,8 @@ export interface LogEntry {
   destination?: string
   copy_id?: number
   oldest_copy_id?: number
+  batch?: string
+  file_id?: number
 }
 
 const timeFormatter = new Intl.DateTimeFormat('zh-CN', {
@@ -37,14 +39,55 @@ function formatSize(bytes: number) {
   return (bytes / 1024 / 1024).toFixed(1) + ' MB'
 }
 
-export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => Promise<void> }) {
+type RetryableBatch = { batch_id: number; targets: SendTarget[] }
+
+export function LogPanel({ logs, onClear, canRetry }: {
+  logs: LogEntry[]
+  onClear: () => Promise<void>
+  canRetry: boolean
+}) {
   const [showDiagnostics, setShowDiagnostics] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
   const [copying, setCopying] = useState<number>()
+  const [retrying, setRetrying] = useState<string>()
+  const [retryable, setRetryable] = useState<RetryableBatch | null>(null)
   const [modal, modalContext] = Modal.useModal()
   const entries = (showDiagnostics ? [...logs] : logs.filter(entry => entry.type !== 'info')).reverse()
+  const destinations = new Map<string, Map<string, LogEntry>>()
+  for (const entry of entries) {
+    if (!entry.batch || !entry.destination) continue
+    const batch = destinations.get(entry.batch) ?? new Map<string, LogEntry>()
+    if (!batch.has(entry.destination)) batch.set(entry.destination, entry)
+    destinations.set(entry.batch, batch)
+  }
+  const renderedBatches = new Set<string>()
   const oldestCopyId = logs.reduce((oldest, entry) => Math.max(oldest, entry.oldest_copy_id ?? 0), 0)
+  const latestManual = entries.find(entry => entry.batch?.startsWith('manual-'))
+
+  useEffect(() => {
+    if (!canRetry || !latestManual) return
+    let current = true
+    void invoke<RetryableBatch | null>('get_retryable_batch').then(value => {
+      if (current) setRetryable(value)
+    }).catch(() => { if (current) setRetryable(null) })
+    return () => { current = false }
+  }, [canRetry, latestManual])
+
+  const retryDelivery = async (batchId: number, target: SendTarget) => {
+    setError('')
+    setNotice('')
+    setRetrying(displayAddress(target))
+    try {
+      const progress = new Channel(() => undefined)
+      await invoke('retry_send_to_device', { batchId, target, progress })
+    } catch (cause) {
+      setError(errorText(cause))
+      setRetryable(null)
+    } finally {
+      setRetrying(undefined)
+    }
+  }
 
   const copyReceived = async (id: number) => {
     setError('')
@@ -57,6 +100,16 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
       setError('复制失败。' + errorText(cause))
     } finally {
       setCopying(undefined)
+    }
+  }
+
+  const revealFile = async (id: number) => {
+    setError('')
+    setNotice('')
+    try {
+      await invoke('reveal_received_file', { id })
+    } catch (cause) {
+      setError(errorText(cause))
     }
   }
 
@@ -119,6 +172,39 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
       {entries.length ? (
         <ul className="log-list">
           {entries.map((entry, index) => {
+            if (entry.batch) {
+              if (renderedBatches.has(entry.batch)) return null
+              renderedBatches.add(entry.batch)
+              const deliveries = Array.from(destinations.get(entry.batch)?.values() ?? [])
+              const sent = deliveries.filter(delivery => delivery.type === 'send').length
+              const failed = deliveries.length - sent
+              const label = entry.batch.startsWith('push-') ? '自动推送' : '单次发送'
+              return (
+                <li className="log-entry" key={entry.batch}>
+                  <span className="log-icon" data-kind={failed ? 'error' : 'send'} aria-hidden="true"><ArrowUpOutlined /></span>
+                  <details className="log-entry-body log-batch">
+                    <summary>
+                      <span>{label} <span className="log-source">{sent} 台已送达{failed > 0 && ` · ${failed} 台失败`}</span></span>
+                      <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
+                    </summary>
+                    <ul className="log-batch-devices">
+                      {deliveries.map(delivery => {
+                        const batch = canRetry && retryable && entry.batch === `manual-${retryable.batch_id}` ? retryable : null
+                        const target = delivery.type === 'error' && batch?.targets.find(target => displayAddress(target) === delivery.destination)
+                        return <li key={delivery.destination}>
+                          <span className="log-kind" data-kind={delivery.type}>{actions[delivery.type]}</span>
+                          <span>{delivery.destination}</span>
+                          {delivery.type === 'error' && <span className="hint">{delivery.content}</span>}
+                          {target && batch && <Button size="small"
+                            loading={retrying === delivery.destination} disabled={retrying !== undefined}
+                            onClick={() => void retryDelivery(batch.batch_id, target)}>重试此设备</Button>}
+                        </li>
+                      })}
+                    </ul>
+                  </details>
+                </li>
+              )
+            }
             const Direction = directionIcons[entry.type] ?? SwapOutlined
             const copyId = entry.copy_id
             return (
@@ -148,6 +234,11 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
                       onClick={() => void copyReceived(copyId)}
                     >
                       重新复制
+                    </Button>
+                  )}
+                  {entry.file_id !== undefined && (
+                    <Button size="small" className="log-copy" onClick={() => void revealFile(entry.file_id!)}>
+                      打开文件位置
                     </Button>
                   )}
                 </div>

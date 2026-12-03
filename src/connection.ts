@@ -1,6 +1,12 @@
 export const DEFAULT_PORT = 9527
 export type ConnectionRole = 'server' | 'client' | 'receiver' | 'sender'
-export type SendTarget = { ip: string; port: number; name?: string }
+export type SendTarget = { ip: string; port: number; name?: string; paired?: boolean }
+export type DeviceGroup = { name: string; targets: SendTarget[] }
+
+export function displayAddress(target: SendTarget) {
+  const host = target.ip.replace(/^\[|\]$/g, '')
+  return (host.includes(':') ? `[${host}]` : host) + ':' + target.port
+}
 
 export interface Config {
   role: string
@@ -16,6 +22,7 @@ export interface Config {
   minimize_to_tray: boolean
   autostart: boolean
   send_targets?: SendTarget[]
+  device_groups?: DeviceGroup[]
 }
 
 export type ConnectionSnapshot = {
@@ -29,7 +36,7 @@ export type ConnectionSnapshot = {
   reason: string
 }
 
-export function parseAddress(value: string) {
+export function parseAddress(value: string, defaultPort = DEFAULT_PORT) {
   const match = value.trim().match(/^(\[[^\]\s]+\]|[\w.-]+)(?::(\d{1,5}))?$/)
   if (!match) return null
 
@@ -39,7 +46,7 @@ export function parseAddress(value: string) {
     if (octets.length !== 4 || octets.some(part => !part || Number(part) > 255)) return null
   }
 
-  const port = rawPort === undefined ? DEFAULT_PORT : Number(rawPort)
+  const port = rawPort === undefined ? defaultPort : Number(rawPort)
   if (port < 1 || port > 65535) return null
   return { ip, port }
 }

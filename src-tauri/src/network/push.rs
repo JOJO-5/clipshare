@@ -84,7 +84,16 @@ pub(crate) struct PushPeer {
 }
 
 impl PushPeer {
+    #[cfg(test)]
     pub fn start(target: SendTarget, changed: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+        Self::start_with_pair(target, changed, None)
+    }
+
+    pub fn start_with_pair(
+        target: SendTarget,
+        changed: Arc<dyn Fn() + Send + Sync>,
+        paired: Option<crate::config::PairedReceiver>,
+    ) -> Arc<Self> {
         let peer = Arc::new(Self {
             link: Mutex::new(Link {
                 snapshot: PushPeerSnapshot {
@@ -105,7 +114,7 @@ impl PushPeer {
             changed,
         });
         let worker = Arc::clone(&peer);
-        thread::spawn(move || worker.run(&target));
+        thread::spawn(move || worker.run(&target, paired.as_ref()));
         peer
     }
 
@@ -130,6 +139,10 @@ impl PushPeer {
         }
     }
 
+    pub fn clear_pending(&self) {
+        self.link.lock().unwrap().pending = None;
+    }
+
     pub fn stop(&self) {
         let mut link = self.link.lock().unwrap();
         link.stopped = true;
@@ -140,11 +153,11 @@ impl PushPeer {
         self.retry.notify_one();
     }
 
-    fn run(&self, target: &SendTarget) {
+    fn run(&self, target: &SendTarget, paired: Option<&crate::config::PairedReceiver>) {
         let mut retry_delay = Duration::from_secs(1);
         let mut generation = 0;
         while !self.link.lock().unwrap().stopped {
-            let error = self.open(target).err();
+            let error = self.open(target, paired).err();
             let protocol_error = error
                 .as_ref()
                 .is_some_and(|error| error.kind() == ErrorKind::InvalidData);
@@ -192,7 +205,10 @@ impl PushPeer {
         }
     }
 
-    fn open(&self, target: &SendTarget) -> IoResult<()> {
+    fn open(&self, target: &SendTarget, paired: Option<&crate::config::PairedReceiver>) -> IoResult<()> {
+        if let Some(paired) = paired {
+            crate::nearby::pairing::verify_address(&target.ip, target.port, paired)?;
+        }
         let mut stream = NetworkManager::connect_with_timeout(&target.ip, target.port)?;
         NetworkManager::configure_connected_stream(&stream)?;
         {

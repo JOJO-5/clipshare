@@ -3,8 +3,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import { Button, Modal, Tabs, notification } from 'antd'
-import { ApiOutlined, MoonOutlined, SettingOutlined, SunOutlined, SwapOutlined } from '@ant-design/icons'
+import { ApiOutlined, MoonOutlined, RocketOutlined, SettingOutlined, SunOutlined, SwapOutlined } from '@ant-design/icons'
 import { ConfigPanel } from './components/ConfigPanel'
+import { QuickTransferPanel, QuickTransferRequest } from './components/QuickTransferPanel'
 import type { TransferPulse } from './components/ConnectionHero'
 import { formatLogTime, LogPanel } from './components/LogPanel'
 import type { LogEntry } from './components/LogPanel'
@@ -14,6 +15,7 @@ import { UpdatePanel } from './components/UpdatePanel'
 import { errorText, type Config, type ConnectionSnapshot } from './connection'
 import { useUpdates } from './updates'
 import { usePush } from './push'
+import { useQuickTransfer } from './quickTransfer'
 import brandIcon from '../src-tauri/icons/64x64.png'
 
 interface WeChatMessage {
@@ -83,12 +85,14 @@ function latestClipboardTransfer(logs: LogEntry[], receiving: boolean) {
 }
 
 function logKey(entry: LogEntry) {
-  return JSON.stringify([entry.time, entry.type, entry.content, entry.source, entry.destination, entry.copy_id])
+  return JSON.stringify([entry.time, entry.type, entry.content, entry.source, entry.destination, entry.copy_id, entry.batch, entry.file_id])
 }
 
 function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: () => void }) {
   const themeAction = lightMode ? '切换到深色模式' : '切换到亮色模式'
   const updates = useUpdates()
+  const quickTransfer = useQuickTransfer()
+  const [activeTab, setActiveTab] = useState('config')
   const [config, setConfig] = useState<Config | null>(null)
   const [configError, setConfigError] = useState('')
   const [connection, setConnection] = useState<ConnectionSnapshot | null>(null)
@@ -119,6 +123,21 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
       setConfigError('读取设置失败。' + errorText(error))
     }
   }, [updateConfig])
+
+  useEffect(() => {
+    let disposed = false
+    let stop: (() => void) | undefined
+    void listen('saved-devices-changed', () => void loadConfig()).then(unlisten => {
+      if (disposed) unlisten()
+      else stop = unlisten
+    }).catch(() => undefined)
+    let stopTray: (() => void) | undefined
+    void listen('tray-action-error', () => setActiveTab('log')).then(unlisten => {
+      if (disposed) unlisten()
+      else stopTray = unlisten
+    }).catch(() => undefined)
+    return () => { disposed = true; stop?.(); stopTray?.() }
+  }, [loadConfig])
 
   const refreshConnection = useCallback(async () => {
     const request = ++connectionRequest.current
@@ -364,6 +383,7 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
   return (
     <div className="app-shell">
       {notificationContextHolder}
+      <QuickTransferRequest incoming={quickTransfer.state.incoming} />
       <Modal
         open={selectedWeChat !== null}
         title={selectedWeChat ? `微信消息 · ${selectedWeChat.sender}` : '微信消息'}
@@ -378,6 +398,8 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
       <main className="app-content">
         <Tabs
           className="main-tabs"
+          activeKey={activeTab}
+          onChange={setActiveTab}
           renderTabBar={(props, TabBar) => (
             <header className="app-header">
               <div className="app-brand">
@@ -408,7 +430,11 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
                 />
               ) : configPlaceholder,
             },
-            { key: 'log', label: '传输记录', icon: <SwapOutlined aria-hidden="true" />, children: <LogPanel logs={logs} onClear={clearLogs} /> },
+            {
+              key: 'quick-transfer', label: '快传', icon: <RocketOutlined aria-hidden="true" />,
+              children: <QuickTransferPanel transfer={quickTransfer} active={activeTab === 'quick-transfer'} />,
+            },
+            { key: 'log', label: '传输记录', icon: <SwapOutlined aria-hidden="true" />, children: <LogPanel logs={logs} onClear={clearLogs} canRetry={connection?.endpoint?.role === 'sender' && !push.state.active} /> },
             {
               key: 'settings',
               label: (
