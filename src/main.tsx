@@ -1,6 +1,6 @@
 import React, { useSyncExternalStore } from 'react'
 import ReactDOM from 'react-dom/client'
-import { ConfigProvider } from 'antd'
+import { ConfigProvider, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import App from './App'
 import './index.css'
@@ -21,11 +21,16 @@ function Root() {
 
   return (
     <ConfigProvider locale={zhCN} button={{ autoInsertSpace: false }} theme={{
+      algorithm: theme.darkAlgorithm,
       token: {
         motion,
-        colorPrimary: '#5141bd',
-        colorText: '#202039',
-        colorBorder: '#cbcbd8',
+        colorPrimary: '#238982',
+        colorText: '#e4edf7',
+        colorTextPlaceholder: '#8a9eb4',
+        colorBgContainer: '#111d2c',
+        colorBgElevated: '#17263a',
+        colorBgBase: '#090e18',
+        colorBorder: '#314358',
         borderRadius: 8,
         fontFamily: '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
         motionDurationFast: '120ms',

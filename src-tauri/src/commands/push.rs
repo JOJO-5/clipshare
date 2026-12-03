@@ -208,7 +208,7 @@ fn observe_clipboard(
     peers: Peers,
     suppression: Arc<ClipboardSuppression>,
     app: tauri::AppHandle,
-    logs: Arc<Mutex<Vec<LogEntry>>>,
+    logs: Arc<Mutex<RecentLogs>>,
     error: Arc<Mutex<Option<String>>>,
 ) {
     // Each link can take the latest copy as soon as it is ready.

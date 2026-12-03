@@ -272,7 +272,7 @@ fn deliver(
 
 pub(super) fn record_delivery(
     app: &tauri::AppHandle,
-    logs: &Mutex<Vec<LogEntry>>,
+    logs: &Mutex<RecentLogs>,
     label: &str,
     frames: &[SendFrame],
     delivery: &Delivery,

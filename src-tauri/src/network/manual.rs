@@ -25,6 +25,8 @@ pub(crate) struct Delivery {
     pub total: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub detail: Option<String>,
+    #[serde(skip)]
+    pub(super) reconnect: bool,
 }
 
 pub(crate) fn send_frames(target: SendTarget, frames: &[SendFrame], start: usize) -> Delivery {
@@ -34,6 +36,7 @@ pub(crate) fn send_frames(target: SendTarget, frames: &[SendFrame], start: usize
         acknowledged: start,
         total: frames.len(),
         detail: None,
+        reconnect: false,
     };
     let mut stream =
         match NetworkManager::connect_with_timeout(&result.target.ip, result.target.port) {
@@ -69,15 +72,17 @@ pub(super) fn deliver_frames(
         acknowledged: start,
         total: frames.len(),
         detail: None,
+        reconnect: false,
     };
     for frame in frames.iter().skip(start) {
         *sequence = sequence.wrapping_add(1).max(1);
         let delivered =
             NetworkManager::write_data_frame(stream, frame.kind, &frame.data, *sequence)
-                .map_err(|_| "写入连接失败，目标可能已断开。")
+                .map_err(|_| ("写入连接失败，目标可能已断开。", true))
                 .and_then(|()| wait_for_delivery(stream, *sequence));
-        if let Err(error) = delivered {
+        if let Err((error, reconnect)) = delivered {
             result.detail = Some(error.into());
+            result.reconnect = reconnect;
             return result;
         }
         result.acknowledged += 1;
@@ -86,30 +91,30 @@ pub(super) fn deliver_frames(
     result
 }
 
-fn wait_for_delivery(stream: &mut TcpStream, sequence: u16) -> Result<(), &'static str> {
+fn wait_for_delivery(stream: &mut TcpStream, sequence: u16) -> Result<(), (&'static str, bool)> {
     let deadline = Instant::now() + MESSAGE_ACK_TIMEOUT;
     loop {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() || stream.set_read_timeout(Some(remaining)).is_err() {
-            return Err("等待接收确认超时。");
+            return Err(("等待接收确认超时。", true));
         }
         let header = MessageHeader::from_reader(stream).map_err(|error| {
             if matches!(
                 error.kind(),
                 std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
             ) {
-                "等待接收确认超时。"
+                ("等待接收确认超时。", true)
             } else {
-                "目标在返回确认前断开了连接。"
+                ("目标在返回确认前断开了连接。", true)
             }
         })?;
         if header.data_len != 0 {
-            return Err("目标正在发送内容，请将目标切换到接收模式。");
+            return Err(("目标正在发送内容，请将目标切换到接收模式。", true));
         }
         match (header.msg_type, header.sequence) {
             (TYPE_ACK, received) if received == sequence => return Ok(()),
             (TYPE_NACK, received) if received == sequence => {
-                return Err("目标未能写入收到的内容。")
+                return Err(("接收端未能写入这次内容。", false))
             }
             _ => {}
         }

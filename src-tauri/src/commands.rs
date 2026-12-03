@@ -1,7 +1,7 @@
 use crate::autostart::set_autostart;
 use crate::clipboard::{ClipboardContent, ClipboardListener, ClipboardSuppression};
 use crate::config::{AppConfig, StartupConnection};
-use crate::logger::LogEntry;
+use crate::logger::{LogEntry, RecentLogs};
 use crate::network::{ConnectionSnapshot, ConnectionStatus};
 use crate::network::NetworkManager;
 use crate::protocol::*;
@@ -107,7 +107,7 @@ fn log_pending_save_error(error: &str) {
 
 pub struct AppState {
     pub network: Arc<Mutex<NetworkManager>>,
-    pub logs: Arc<Mutex<Vec<LogEntry>>>,
+    pub logs: Arc<Mutex<RecentLogs>>,
     pub clipboard_listener: Mutex<Option<ClipboardListener>>,
     pub clipboard_suppression: Arc<ClipboardSuppression>,
     receive_history: Arc<Mutex<ReceiveHistory>>,
@@ -115,6 +115,7 @@ pub struct AppState {
     push: push::PushState,
     pub minimize_to_tray: AtomicBool,
     pub wechat_monitor: Mutex<Option<WeChatMonitor>>,
+    wechat_refresh: Mutex<()>,
     pub wechat_tracker: Arc<Mutex<MessageTracker>>,
 }
 
@@ -122,7 +123,7 @@ impl Default for AppState {
     fn default() -> Self {
         Self {
             network: Arc::new(Mutex::new(NetworkManager::new())),
-            logs: Arc::new(Mutex::new(Vec::new())),
+            logs: Arc::new(Mutex::new(RecentLogs::default())),
             clipboard_listener: Mutex::new(None),
             clipboard_suppression: Arc::new(ClipboardSuppression::new()),
             receive_history: Arc::new(Mutex::new(ReceiveHistory::default())),
@@ -130,6 +131,7 @@ impl Default for AppState {
             push: push::PushState::default(),
             minimize_to_tray: AtomicBool::new(AppConfig::load().minimize_to_tray),
             wechat_monitor: Mutex::new(None),
+            wechat_refresh: Mutex::new(()),
             wechat_tracker: Arc::new(Mutex::new(MessageTracker::with_pending(
                 load_pending_wechat_messages(),
             ))),
@@ -143,68 +145,86 @@ pub fn get_config() -> AppConfig {
 }
 
 #[command]
-pub fn save_config(
-    config: AppConfig,
-    window: tauri::Window,
-    state: State<AppState>,
-) -> Result<(), String> {
-    let config = AppConfig::update(|saved| {
-        set_autostart(config.autostart)?;
-        *saved = config;
-        Ok(())
-    })?;
-    apply_runtime_preferences(window, state.inner(), config)
-}
-
-fn apply_runtime_preferences(
-    window: tauri::Window,
-    state: &AppState,
-    config: AppConfig,
-) -> Result<(), String> {
-    state.minimize_to_tray.store(config.minimize_to_tray, Ordering::Relaxed);
-    restart_wechat_monitor(window, state, config)
+pub async fn save_config(config: AppConfig, window: tauri::Window) -> Result<(), String> {
+    write_preferences(config, window, false).await.map(|_| ())
 }
 
 #[command]
-pub fn save_preferences(
+pub async fn save_preferences(config: AppConfig, window: tauri::Window) -> Result<AppConfig, String> {
+    write_preferences(config, window, true).await
+}
+
+async fn write_preferences(
     mut config: AppConfig,
     window: tauri::Window,
-    state: State<AppState>,
+    preserve_connection: bool,
 ) -> Result<AppConfig, String> {
-    let config = AppConfig::update(|saved| {
-        config.role = saved.role.clone();
-        config.port = saved.port;
-        config.target_ip = saved.target_ip.clone();
-        config.target_port = saved.target_port;
-        config.max_file_size = saved.max_file_size;
-        config.send_targets.clone_from(&saved.send_targets);
-        config.selected_send_targets.clone_from(&saved.selected_send_targets);
-        config.resume_connection = saved.resume_connection;
-        config.resume_push = saved.resume_push;
-        set_autostart(config.autostart)?;
-        *saved = config;
-        Ok(())
-    })?;
-    apply_runtime_preferences(window, state.inner(), config.clone())?;
-    Ok(config)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut update_monitor = false;
+        let config = AppConfig::update(|saved| {
+            if preserve_connection {
+                config.role = saved.role.clone();
+                config.port = saved.port;
+                config.target_ip = saved.target_ip.clone();
+                config.target_port = saved.target_port;
+                config.max_file_size = saved.max_file_size;
+                config.send_targets.clone_from(&saved.send_targets);
+                config.selected_send_targets.clone_from(&saved.selected_send_targets);
+                config.resume_connection = saved.resume_connection;
+                config.resume_push = saved.resume_push;
+            }
+            update_monitor = wechat_options_changed(saved, &config);
+            if config.autostart != saved.autostart {
+                set_autostart(config.autostart)?;
+            }
+            *saved = config;
+            Ok(())
+        })?;
+        window
+            .state::<AppState>()
+            .minimize_to_tray
+            .store(config.minimize_to_tray, Ordering::Relaxed);
+        if update_monitor {
+            refresh_wechat_in_background(window);
+        }
+        Ok(config)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn wechat_options_changed(previous: &AppConfig, next: &AppConfig) -> bool {
+    previous.wechat_enabled != next.wechat_enabled
+        || (next.wechat_enabled
+            && (previous.wechat_session_filter != next.wechat_session_filter
+                || previous.wechat_preview_limit != next.wechat_preview_limit))
 }
 
 #[command]
-pub fn set_wechat_monitor_enabled(
-    enabled: bool,
-    window: tauri::Window,
-    state: State<AppState>,
-) -> Result<(), String> {
-    let config = AppConfig::update(|config| {
-        config.wechat_enabled = enabled;
+pub async fn set_wechat_monitor_enabled(enabled: bool, window: tauri::Window) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        AppConfig::update(|config| {
+            config.wechat_enabled = enabled;
+            Ok(())
+        })?;
+        refresh_wechat_in_background(window);
         Ok(())
-    })?;
-    if enabled {
-        start_wechat_monitor_with_config(window, state.inner(), config)
-    } else {
-        stop_wechat_monitor(&window, state.inner());
-        Ok(())
-    }
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn refresh_wechat_in_background(window: tauri::Window) {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = window.state::<AppState>();
+        let _refresh = state.wechat_refresh.lock().unwrap();
+        if let Err(error) = restart_wechat_monitor(window.clone(), state.inner(), AppConfig::load()) {
+            let entry = LogEntry::error(&format!("微信监听更新失败。{error}"));
+            entry.write_to_file().ok();
+            state.logs.lock().unwrap().push(entry.clone());
+            let _ = window.app_handle().emit("wechat-monitor-log", &entry);
+        }
+    });
 }
 
 const MAX_RECEIVED_FILES: usize = 100;
@@ -353,7 +373,7 @@ pub fn restore_saved_connection(
 
 fn install_network_status_logger(
     network: &NetworkManager,
-    logs: Arc<Mutex<Vec<LogEntry>>>,
+    logs: Arc<Mutex<RecentLogs>>,
     app_handle: tauri::AppHandle,
 ) {
     network.set_status_handler(move |status, reason| {
@@ -423,12 +443,13 @@ fn restart_wechat_monitor(
 }
 
 fn stop_wechat_monitor(window: &tauri::Window, state: &AppState) {
-    let stopped = state
+    let monitor = state
         .wechat_monitor
         .lock()
-        .map(|mut monitor| monitor.take().is_some())
-        .unwrap_or(false);
-    if stopped {
+        .ok()
+        .and_then(|mut slot| slot.take());
+    if monitor.is_some() {
+        drop(monitor);
         let entry = LogEntry::info("wechat-monitor", "wechat-monitor stopped");
         entry.write_to_file().ok();
         state.logs.lock().unwrap().push(entry.clone());
@@ -574,7 +595,7 @@ pub fn send_image(
 
 #[command]
 pub fn get_logs(state: State<AppState>) -> Vec<LogEntry> {
-    state.logs.lock().unwrap().clone()
+    state.logs.lock().unwrap().snapshot()
 }
 
 #[command]
@@ -747,6 +768,17 @@ fn cleanup_received_files(directory: &Path, current_file: &Path) {
 mod tests {
     use super::*;
     use std::time::{Duration, SystemTime};
+
+    #[test]
+    fn saving_tray_and_notification_preferences_does_not_restart_wechat_scan() {
+        let saved = AppConfig::default();
+        let mut edited = saved.clone();
+        edited.minimize_to_tray = !saved.minimize_to_tray;
+        edited.wechat_show_content = !saved.wechat_show_content;
+        assert!(!wechat_options_changed(&saved, &edited));
+        edited.wechat_session_filter = "办公".into();
+        assert!(wechat_options_changed(&saved, &edited));
+    }
 
     #[test]
     fn clipboard_content_is_not_marked_delivered_when_peer_is_disconnected() {

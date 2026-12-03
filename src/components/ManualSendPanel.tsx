@@ -213,8 +213,10 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
                 </Checkbox>
                 <div className="send-target-actions">
                   <span aria-live="polite">
-                    {peer && <span className="send-status" data-state={peer.phase}>
-                      {pushStatus[peer.phase]}{peer.phase === 'connected' && peer.delivered > 0 && ` · 已推送 ${peer.delivered}`}
+                    {peer && <span className="send-status" data-state={peer.phase === 'connected' && peer.detail ? 'attention' : peer.phase}>
+                      {pushStatus[peer.phase]}{peer.phase === 'connected' && (peer.detail
+                        ? ' · 写入失败'
+                        : peer.delivered > 0 && ` · 已推送 ${peer.delivered}`)}
                     </span>}
                     {(waiting || result) && (
                       <span className="send-status" data-state={waiting ? undefined : result?.state}>

@@ -98,6 +98,8 @@ impl PushPeer {
     }
 
     fn run(&self, target: &SendTarget) {
+        let mut retry_delay = Duration::from_secs(1);
+        let mut generation = 0;
         while !self.link.lock().unwrap().stopped {
             let detail = self.open(target).err().map(|error| match error.kind() {
                 ErrorKind::ConnectionRefused => "目标拒绝连接，请确认接收端已开始监听。".into(),
@@ -111,6 +113,10 @@ impl PushPeer {
             link.pending = None;
             if link.stopped {
                 return;
+            }
+            if link.generation != generation {
+                generation = link.generation;
+                retry_delay = Duration::from_secs(1);
             }
             let changed = link.snapshot.phase != PushPhase::Reconnecting
                 || detail
@@ -127,9 +133,10 @@ impl PushPeer {
             let link = self.link.lock().unwrap();
             drop(
                 self.retry
-                    .wait_timeout_while(link, Duration::from_secs(1), |link| !link.stopped)
+                    .wait_timeout_while(link, retry_delay, |link| !link.stopped)
                     .unwrap(),
             );
+            retry_delay = (retry_delay * 2).min(Duration::from_secs(5));
         }
     }
 
@@ -183,13 +190,13 @@ impl PushPeer {
                     link.snapshot.detail = delivery.detail.clone();
                     if sent {
                         link.snapshot.delivered += 1;
-                    } else {
+                    } else if delivery.reconnect {
                         link.snapshot.phase = PushPhase::Reconnecting;
                     }
                 }
                 (batch.on_delivery)(&batch.frames, &delivery);
                 (self.changed)();
-                if !sent {
+                if delivery.reconnect {
                     return Ok(());
                 }
                 last_seen = Instant::now();
@@ -284,6 +291,50 @@ mod tests {
 
         assert!(!idle_input_ready(&sender).unwrap());
         assert_eq!(sender.read_timeout().unwrap(), Some(HEARTBEAT_TIMEOUT));
+    }
+
+    #[test]
+    fn a_rejected_copy_leaves_the_push_connection_open() {
+        let port = port();
+        let receiver = NetworkManager::new();
+        let (received, contents) = channel();
+        receiver
+            .start_receiver(port, move |data, _, _| {
+                if data == b"reject" {
+                    return Err("clipboard temporarily unavailable".to_string());
+                }
+                received.send(data).unwrap();
+                Ok(())
+            })
+            .unwrap();
+        let sender = peer(port);
+        wait_for(|| sender.snapshot().phase == PushPhase::Connected);
+        let stamp = sender.link.lock().unwrap().baseline.wrapping_add(1);
+        let generation = sender.connected_generation(stamp).unwrap();
+        let (report, reports) = channel();
+        sender.enqueue(
+            generation,
+            Arc::new(PushBatch {
+                frames: vec![SendFrame {
+                    kind: TYPE_TEXT,
+                    data: b"reject".to_vec(),
+                }],
+                on_delivery: Box::new(move |_, delivery| {
+                    report.send(delivery.clone()).unwrap();
+                }),
+            }),
+        );
+        let delivery = reports.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(delivery.state, DeliveryState::Failed);
+        assert!(!delivery.reconnect);
+        assert_eq!(sender.connected_generation(stamp), Some(generation));
+        sender.enqueue(generation, batch(b"second copy"));
+        assert_eq!(
+            contents.recv_timeout(Duration::from_secs(2)).unwrap(),
+            b"second copy"
+        );
+        sender.stop();
+        receiver.disconnect();
     }
 
     #[test]

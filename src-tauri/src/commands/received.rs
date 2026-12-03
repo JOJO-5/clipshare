@@ -70,7 +70,7 @@ struct IncomingWeChat<'a> {
 
 pub(super) struct IncomingClipboard {
     app: tauri::AppHandle,
-    logs: Arc<Mutex<Vec<LogEntry>>>,
+    logs: Arc<Mutex<RecentLogs>>,
     suppression: Arc<ClipboardSuppression>,
     history: Arc<Mutex<ReceiveHistory>>,
 }
