@@ -99,15 +99,27 @@ impl PushPeer {
 
     fn run(&self, target: &SendTarget) {
         while !self.link.lock().unwrap().stopped {
-            self.open(target).ok();
+            let detail = self.open(target).err().map(|error| match error.kind() {
+                ErrorKind::ConnectionRefused => "目标拒绝连接，请确认接收端已开始监听。".into(),
+                ErrorKind::UnexpectedEof
+                | ErrorKind::ConnectionReset
+                | ErrorKind::ConnectionAborted => "连接已关闭，正在重试。".into(),
+                _ => format!("连接失败。{error}"),
+            });
             let mut link = self.link.lock().unwrap();
             link.socket = None;
             link.pending = None;
             if link.stopped {
                 return;
             }
-            let changed = link.snapshot.phase != PushPhase::Reconnecting;
+            let changed = link.snapshot.phase != PushPhase::Reconnecting
+                || detail
+                    .as_ref()
+                    .is_some_and(|detail| link.snapshot.detail.as_ref() != Some(detail));
             link.snapshot.phase = PushPhase::Reconnecting;
+            if detail.is_some() {
+                link.snapshot.detail = detail;
+            }
             drop(link);
             if changed {
                 (self.changed)();
@@ -186,29 +198,38 @@ impl PushPeer {
                 NetworkManager::write_control_frame(stream, TYPE_HEARTBEAT, 0)?;
                 last_heartbeat = Instant::now();
             }
-            if last_seen.elapsed() >= HEARTBEAT_TIMEOUT {
-                return Err(ErrorKind::TimedOut.into());
-            }
-
-            // Peek distinguishes an idle socket from a truncated control frame.
-            stream.set_read_timeout(Some(Duration::from_millis(100)))?;
-            match stream.peek(&mut [0]) {
-                Ok(0) => return Ok(()),
-                Ok(_) => {
-                    stream.set_read_timeout(Some(HEARTBEAT_TIMEOUT))?;
-                    let header = MessageHeader::from_reader(stream)?;
-                    if header.data_len != 0
-                        || !matches!(header.msg_type, TYPE_HEARTBEAT | TYPE_ACK | TYPE_NACK)
-                    {
-                        return Err(ErrorKind::InvalidData.into());
-                    }
-                    last_seen = Instant::now();
+            if idle_input_ready(stream)? {
+                stream.set_read_timeout(Some(HEARTBEAT_TIMEOUT))?;
+                let header = MessageHeader::from_reader(stream)?;
+                if header.data_len != 0
+                    || !matches!(header.msg_type, TYPE_HEARTBEAT | TYPE_ACK | TYPE_NACK)
+                {
+                    return Err(ErrorKind::InvalidData.into());
                 }
-                Err(error)
-                    if matches!(error.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock) => {}
-                Err(error) => return Err(error),
+                last_seen = Instant::now();
+            } else if last_seen.elapsed() >= HEARTBEAT_TIMEOUT {
+                return Err(std::io::Error::new(
+                    ErrorKind::TimedOut,
+                    "等待接收端心跳超时。",
+                ));
+            } else {
+                thread::sleep(Duration::from_millis(100));
             }
         }
+    }
+}
+
+fn idle_input_ready(stream: &TcpStream) -> IoResult<bool> {
+    // Windows sockets may become unreliable after a blocking read times out.
+    // Only probe readiness here and restore blocking mode before doing real I/O.
+    stream.set_nonblocking(true)?;
+    let result = stream.peek(&mut [0]);
+    stream.set_nonblocking(false)?;
+    match result {
+        Ok(0) => Err(ErrorKind::UnexpectedEof.into()),
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
@@ -255,6 +276,17 @@ mod tests {
     }
 
     #[test]
+    fn idle_push_keeps_the_connection_read_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (_receiver, _) = listener.accept().unwrap();
+        sender.set_read_timeout(Some(HEARTBEAT_TIMEOUT)).unwrap();
+
+        assert!(!idle_input_ready(&sender).unwrap());
+        assert_eq!(sender.read_timeout().unwrap(), Some(HEARTBEAT_TIMEOUT));
+    }
+
+    #[test]
     fn push_links_remain_independent_and_reconnect_without_replaying() {
         let first_port = port();
         let first_receiver = NetworkManager::new();
@@ -274,6 +306,7 @@ mod tests {
             first.snapshot().phase == PushPhase::Connected
                 && second.snapshot().phase == PushPhase::Reconnecting
         });
+        assert!(second.snapshot().detail.is_some());
         let stamp = first.link.lock().unwrap().baseline;
         assert_eq!(
             first.connected_generation(stamp),
@@ -294,6 +327,7 @@ mod tests {
             })
             .unwrap();
         wait_for(|| second.snapshot().phase == PushPhase::Connected);
+        assert!(second.snapshot().detail.is_none());
         assert_eq!(
             second_got.recv_timeout(Duration::from_millis(180)),
             Err(RecvTimeoutError::Timeout)
