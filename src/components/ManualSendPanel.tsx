@@ -1,5 +1,5 @@
 import { useState } from 'react'
-import { Button, Checkbox, Input } from 'antd'
+import { Button, Checkbox, Input, Modal } from 'antd'
 import { CloseOutlined, EditOutlined, PauseOutlined, PlayCircleOutlined, SendOutlined } from '@ant-design/icons'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { errorText, parseAddress, type SendTarget } from '../connection'
@@ -52,6 +52,9 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
   const [report, setReport] = useState<Pick<SendReport, 'batch_id' | 'label'>>()
   const [deliveries, setDeliveries] = useState<Record<string, Delivery>>({})
   const [pending, setPending] = useState<string[]>([])
+  const [removed, setRemoved] = useState<{ target: SendTarget; index: number }>()
+  const [notice, setNotice] = useState('')
+  const [modal, modalContext] = Modal.useModal()
 
   const active = push.state.active
   const peerByAddress = new Map(push.state.peers.map(peer => [addressOf(peer.target), peer]))
@@ -86,13 +89,49 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
     }
     const saved = { ...target, name: name.trim() }
     const next = editing ? targets.map(item => addressOf(item) === editing ? saved : item) : [...targets, saved]
-    if (await save(next)) clearDraft()
+    if (await save(next)) {
+      clearDraft()
+      if (removed && addressOf(removed.target) === addressOf(saved)) {
+        setRemoved(undefined)
+        setNotice('')
+      }
+    }
   }
 
   const clearDraft = () => {
     setDraft('')
     setName('')
     setEditing(undefined)
+  }
+
+  const removeTarget = async (target: SendTarget) => {
+    const address = addressOf(target)
+    const disconnects = peerByAddress.has(address)
+    const confirmed = await modal.confirm({
+      title: '移除「' + (target.name || address) + '」？',
+      content: disconnects ? '将断开这台设备，并从已保存的接收设备中移除。' : '将从已保存的接收设备中移除。',
+      okText: disconnects ? '移除并断开' : '移除设备',
+      okButtonProps: { danger: true },
+      cancelText: '取消',
+      autoFocusButton: 'cancel',
+    })
+    if (!confirmed) return
+
+    if (await save(targets.filter(item => item !== target))) {
+      if (editing === address) clearDraft()
+      setRemoved({ target, index: targets.indexOf(target) })
+      setNotice('已移除 ' + (target.name || address))
+    }
+  }
+
+  const undoRemoval = async () => {
+    if (!removed || busy) return
+    const next = [...targets]
+    next.splice(removed.index, 0, removed.target)
+    if (await save(next)) {
+      setRemoved(undefined)
+      setNotice('设备已恢复，可重新勾选')
+    }
   }
 
   const changePush = async (command: 'start_push' | 'set_push_targets' | 'pause_push', addresses?: string[]) => {
@@ -118,6 +157,10 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
     if (busy || active || !ready || destinations.length === 0 || (retry && !report)) return
 
     setError('')
+    if (!retry) {
+      setReport(undefined)
+      setDeliveries({})
+    }
     onBusyChange(true)
     setPending(destinations.map(addressOf))
     const received: Record<string, Delivery> = {}
@@ -163,9 +206,10 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
 
   return (
     <section className="manual-send-panel" aria-labelledby="send-heading">
+      {modalContext}
       <div className="send-panel-heading">
         <h3 id="send-heading">接收设备</h3>
-        {active && <span className="send-online">{online}/{selectedAddresses.length} 台已连接</span>}
+        {active && <span className="send-online" data-online={online > 0}>{online}/{selectedAddresses.length} 台已连接</span>}
       </div>
       <div className="send-address-form">
         <Input
@@ -225,7 +269,7 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
                     )}
                   </span>
                   {result && result.state !== 'sent' && !waiting && report && (
-                    <Button size="small" disabled={busy} onClick={() => void send(target)}>重试</Button>
+                    <Button size="small" disabled={busy} onClick={() => void send(target)}>重试上批</Button>
                   )}
                   <Button size="small" type="text" disabled={busy} aria-label={`编辑 ${label} 的名称`}
                     icon={<EditOutlined aria-hidden="true" />}
@@ -233,10 +277,8 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
                   />
                   <Button size="small" type="text" disabled={busy} aria-label={`移除 ${label}`}
                     icon={<CloseOutlined aria-hidden="true" />}
-                    onClick={() => {
-                      if (editing === address) clearDraft()
-                      void save(targets.filter(item => item !== target))
-                    }}
+                    title={`移除 ${label}`}
+                    onClick={() => void removeTarget(target)}
                   />
                 </div>
                 {detail && !waiting && (
@@ -250,9 +292,17 @@ export function ManualSendPanel({ initialTargets, push, ready, connectionAvailab
         </ul>
       )}
       {(error || push.state.error) && <p className="action-error" role="alert">{error || push.state.error}</p>}
+      {notice && (
+        <div className="send-undo">
+          <span role="status" className="hint">{notice}</span>
+          {removed && !targets.some(target => addressOf(target) === addressOf(removed.target)) && (
+            <Button type="link" size="small" disabled={busy} onClick={() => void undoRemoval()}>撤销移除</Button>
+          )}
+        </div>
+      )}
       <div className="send-actions">
         <span className="hint" aria-live="polite">
-          {active ? '复制新内容即可推送' : `${paused ? '已暂停 · ' : ''}已选 ${selectedAddresses.length} 台${report ? ` · 上次发送 ${report.label}` : ''}`}
+          {active ? '勾选的设备会接收新复制的内容' : `${paused ? '已暂停 · ' : ''}已选 ${selectedAddresses.length} 台${report ? ` · 上次发送 ${report.label}` : ''}`}
         </span>
         <div className="send-controls">
           {active ? (

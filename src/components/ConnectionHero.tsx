@@ -1,32 +1,29 @@
-import { useEffect, useRef, useState } from 'react'
+import { useRef, useState } from 'react'
 import transferArt from '../assets/lan-transfer.webp'
 import type { ConnectionPresentation } from './StatusIndicator'
 
-interface Props {
-  status: ConnectionPresentation
-  lastTransfer?: string
-}
+export type TransferPulse = { id: number; direction: 'send' | 'recv' }
 
-export function ConnectionHero({ status, lastTransfer }: Props) {
-  const priorTransfer = useRef(lastTransfer)
-  const [pulse, setPulse] = useState(0)
-  useEffect(() => {
-    if (lastTransfer && priorTransfer.current !== lastTransfer && status.phase === 'connected') {
-      setPulse(previous => previous + 1)
-    }
-    priorTransfer.current = lastTransfer
-  }, [lastTransfer, status.phase])
+export function ConnectionHero({ status, transferPulse }: { status: ConnectionPresentation; transferPulse?: TransferPulse }) {
+  const initialPulse = useRef(transferPulse)
+  const [finishedPulse, setFinishedPulse] = useState<number>()
+  const pulse = transferPulse !== initialPulse.current && transferPulse?.id !== finishedPulse ? transferPulse : undefined
 
   return (
     <div className="connection-hero" data-phase={status.phase}>
       <div className="transfer-stage" aria-hidden="true">
         <img src={transferArt} className="transfer-art" alt="" />
-        <div className="transfer-ring transfer-ring-local" />
-        <div className="transfer-ring transfer-ring-remote" />
+        <div className="transfer-node transfer-node-local"><i className="transfer-radar" /></div>
+        <div className="transfer-node transfer-node-remote"><i className="transfer-radar" /></div>
         <div className="transfer-beam">
           <i />
-          {status.phase === 'connected' && pulse > 0 && <b key={pulse} className="transfer-packet" />}
         </div>
+        {pulse && (
+          <div key={pulse.id} className="transfer-burst" data-direction={pulse.direction}>
+            <div className="transfer-path"><i className="transfer-packet" /></div>
+            <i className="transfer-impact" onAnimationEnd={() => setFinishedPulse(pulse.id)} />
+          </div>
+        )}
       </div>
       <div className="hero-copy">
         <h2>设备连接</h2>

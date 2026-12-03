@@ -3,8 +3,9 @@ import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import { isPermissionGranted, onAction, requestPermission, sendNotification } from '@tauri-apps/plugin-notification'
 import { Button, Modal, Tabs, notification } from 'antd'
-import { ApiOutlined, SettingOutlined, SwapOutlined } from '@ant-design/icons'
+import { ApiOutlined, MoonOutlined, SettingOutlined, SunOutlined, SwapOutlined } from '@ant-design/icons'
 import { ConfigPanel } from './components/ConfigPanel'
+import type { TransferPulse } from './components/ConnectionHero'
 import { formatLogTime, LogPanel } from './components/LogPanel'
 import type { LogEntry } from './components/LogPanel'
 import { SettingsPanel } from './components/SettingsPanel'
@@ -85,7 +86,8 @@ function logKey(entry: LogEntry) {
   return JSON.stringify([entry.time, entry.type, entry.content, entry.source, entry.destination, entry.copy_id])
 }
 
-function App() {
+function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: () => void }) {
+  const themeAction = lightMode ? '切换到深色模式' : '切换到亮色模式'
   const updates = useUpdates()
   const [config, setConfig] = useState<Config | null>(null)
   const [configError, setConfigError] = useState('')
@@ -94,6 +96,7 @@ function App() {
   const push = usePush()
   const connectionStatus = connectionPresentation(connection, connectionError, push.state)
   const [logs, setLogs] = useState<LogEntry[]>([])
+  const [transferPulse, setTransferPulse] = useState<TransferPulse>()
   const [selectedWeChat, setSelectedWeChat] = useState<WeChatMessage | null>(null)
   const [notificationApi, notificationContextHolder] = notification.useNotification()
   const wechatMessages = useRef(new Map<string, WeChatMessage>())
@@ -147,6 +150,13 @@ function App() {
     let stopNetworkStatusLog: (() => void) | undefined
     let stopNotificationAction: (() => void) | undefined
     const appendLog = (entry: LogEntry) => setLogs(prev => [...prev.slice(-499), entry])
+    const appendTransfer = (entry: LogEntry) => {
+      appendLog(entry)
+      const direction = entry.type
+      if ((direction === 'send' || direction === 'recv') && ['text', 'image', 'file'].includes(entry.dataType)) {
+        setTransferPulse(previous => ({ id: (previous?.id ?? 0) + 1, direction }))
+      }
+    }
 
     const subscribeToLogs = async () => {
       let permissionGranted = false
@@ -190,9 +200,9 @@ function App() {
       }
 
       const [changed, received, wechat, wechatMonitorLog, clipboardMonitorLog, networkStatusLog] = await Promise.all([
-        listen<LogEntry>('clipboard-changed', event => appendLog(event.payload)),
+        listen<LogEntry>('clipboard-changed', event => appendTransfer(event.payload)),
         listen<LogEntry>('clipboard-received', event => {
-          if (event.payload.dataType !== 'wechat') appendLog(event.payload)
+          if (event.payload.dataType !== 'wechat') appendTransfer(event.payload)
         }),
         listen<WeChatMessage>('wechat-received', event => {
           const preview = truncatePreview(
@@ -373,6 +383,9 @@ function App() {
               <div className="app-brand">
                 <img className="brand-mark" src={brandIcon} alt="" />
                 <h1>ClipShare</h1>
+                <button type="button" className="theme-toggle" aria-label={themeAction} title={themeAction} onClick={onToggleTheme}>
+                  {lightMode ? <MoonOutlined aria-hidden="true" /> : <SunOutlined aria-hidden="true" />}
+                </button>
               </div>
               <TabBar {...props} />
               <div className="header-status">
@@ -390,6 +403,7 @@ function App() {
                   connectionStatus={connectionStatus}
                   push={push}
                   lastTransfer={latestClipboardTransfer(logs, connection?.endpoint?.role === 'receiver')}
+                  transferPulse={transferPulse}
                   onConnectionChange={refreshConnection}
                 />
               ) : configPlaceholder,

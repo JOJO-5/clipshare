@@ -3,7 +3,7 @@ import { Button, Input, InputNumber, Modal, Radio, Select, type InputRef } from 
 import { ArrowRightOutlined, CheckOutlined, CopyOutlined, DesktopOutlined, LoginOutlined, SendOutlined, TeamOutlined } from '@ant-design/icons'
 import { invoke } from '@tauri-apps/api/core'
 import { DEFAULT_PORT, errorText, parseAddress, type Config, type ConnectionRole, type ConnectionSnapshot } from '../connection'
-import { ConnectionHero } from './ConnectionHero'
+import { ConnectionHero, type TransferPulse } from './ConnectionHero'
 import type { ConnectionPresentation } from './StatusIndicator'
 import type { PushController } from '../push'
 import { ManualSendPanel } from './ManualSendPanel'
@@ -14,6 +14,7 @@ interface Props {
   connectionStatus: ConnectionPresentation
   push: PushController
   lastTransfer: string | undefined
+  transferPulse?: TransferPulse
   onConnectionChange: () => Promise<void>
 }
 
@@ -25,7 +26,14 @@ function connectionError(error: unknown) {
   return '操作失败。' + detail
 }
 
-export function ConfigPanel({ config, connection, connectionStatus, push, lastTransfer, onConnectionChange }: Props) {
+const roleLabels: Record<ConnectionRole, string> = {
+  server: '等待另一台连接',
+  client: '连接另一台',
+  receiver: '多设备接收',
+  sender: '多设备发送',
+}
+
+export function ConfigPanel({ config, connection, connectionStatus, push, lastTransfer, transferPulse, onConnectionChange }: Props) {
   const [role, setRole] = useState<ConnectionRole>(
     config.role === 'client' || config.role === 'receiver' || config.role === 'sender' ? config.role : 'server',
   )
@@ -104,7 +112,11 @@ export function ConfigPanel({ config, connection, connectionStatus, push, lastTr
           okText: '切换连接',
           cancelText: '取消',
         })
-        if (!confirmed) return
+        if (!confirmed) {
+          const currentRole = connection?.endpoint?.role
+          if (currentRole) setRole(currentRole)
+          return
+        }
       }
       if (role === 'sender') {
         await invoke('enter_manual_sender')
@@ -132,7 +144,7 @@ export function ConfigPanel({ config, connection, connectionStatus, push, lastTr
   return (
     <section className="connection-panel" data-role={role}>
       {modalContext}
-      <ConnectionHero status={connectionStatus} lastTransfer={lastTransfer} />
+      <ConnectionHero status={connectionStatus} transferPulse={transferPulse} />
       <div className="connection-setup">
         <fieldset className="role-field">
           <legend>连接方式</legend>
@@ -143,11 +155,16 @@ export function ConfigPanel({ config, connection, connectionStatus, push, lastTr
             disabled={busy}
             onChange={event => { setRole(event.target.value); setError('') }}
           >
-            <Radio.Button value="server"><DesktopOutlined aria-hidden="true" /> 等待另一台连接</Radio.Button>
-            <Radio.Button value="client"><LoginOutlined aria-hidden="true" /> 连接另一台</Radio.Button>
-            <Radio.Button value="receiver"><TeamOutlined aria-hidden="true" /> 多设备接收</Radio.Button>
-            <Radio.Button value="sender"><SendOutlined aria-hidden="true" /> 多设备发送</Radio.Button>
+            <Radio.Button value="server"><DesktopOutlined aria-hidden="true" /> {roleLabels.server}</Radio.Button>
+            <Radio.Button value="client"><LoginOutlined aria-hidden="true" /> {roleLabels.client}</Radio.Button>
+            <Radio.Button value="receiver"><TeamOutlined aria-hidden="true" /> {roleLabels.receiver}</Radio.Button>
+            <Radio.Button value="sender"><SendOutlined aria-hidden="true" /> {roleLabels.sender}</Radio.Button>
           </Radio.Group>
+          {connection?.endpoint && connection.endpoint.role !== role && (
+            <p className="hint role-context" role="status">
+              当前为「{roleLabels[connection.endpoint.role]}」，确认切换后生效。
+            </p>
+          )}
         </fieldset>
 
         <div hidden={role !== 'sender'}>
@@ -193,7 +210,7 @@ export function ConfigPanel({ config, connection, connectionStatus, push, lastTr
               )}
             </div>
             <p className="hint">
-              {role === 'receiver' ? '发送端选择「连接另一台」并粘贴此地址。请在可信局域网使用。'
+              {role === 'receiver' ? '本机只接收。对方可在「连接另一台」或「多设备发送」中使用此地址。请在可信局域网使用。'
                 : endpoint?.role === 'server'
                 ? '在另一台设备上选择「连接另一台」，然后粘贴此地址。'
                 : '开始等待后，在另一台设备上粘贴此地址。'}

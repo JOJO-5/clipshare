@@ -3,9 +3,14 @@ import { Button, Form, Input, InputNumber, Switch } from 'antd'
 import { invoke } from '@tauri-apps/api/core'
 import { errorText, type Config } from '../connection'
 
+const savedFields = [
+  'wechat_session_filter', 'wechat_preview_limit', 'wechat_show_content', 'minimize_to_tray', 'autostart',
+] as const
+
 export function SettingsPanel({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
   const [form] = Form.useForm<Config>()
   const [busy, setBusy] = useState(false)
+  const [dirty, setDirty] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
@@ -31,7 +36,9 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
     setError('')
     try {
       const updated = await invoke<Config>('save_preferences', { config: { ...config, ...values } })
+      form.setFieldsValue(updated)
       onChange(updated)
+      setDirty(false)
       setNotice('设置已保存')
     } catch (cause) {
       setError('保存失败。' + errorText(cause))
@@ -48,7 +55,13 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
       initialValues={config}
       disabled={busy}
       onFinish={values => void save(values)}
-      onValuesChange={() => { setNotice(''); setError('') }}
+      onValuesChange={(changed: Partial<Config>, values: Config) => {
+        if (!('wechat_enabled' in changed)) {
+          setDirty(savedFields.some(field => values[field] !== config[field]))
+        }
+        setNotice('')
+        setError('')
+      }}
     >
       <div className="settings-groups">
         <section aria-labelledby="wechat-settings">
@@ -86,9 +99,11 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
         </section>
       </div>
       <div className="settings-actions">
-        <Button htmlType="submit" type="primary" loading={busy}>保存设置</Button>
+        <Button htmlType="submit" type="primary" loading={busy} disabled={!dirty}>保存设置</Button>
         {error && <span role="alert" className="action-error">{error}</span>}
-        {notice && <span role="status" className="muted">{notice}</span>}
+        <span role="status" className={dirty ? 'muted settings-unsaved' : 'muted'}>
+          {dirty ? '有未保存的设置' : notice}
+        </span>
       </div>
     </Form>
   )

@@ -64,9 +64,13 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
     setError('')
     setNotice('')
     try {
-      const text = logs.map(entry => JSON.stringify(entry)).join('\n')
+      const text = logs.map(({ time, type, dataType, size, content }) => {
+        const wechat = /^wechat(?:-|$)/.test(dataType)
+        const detail = !wechat && (type === 'info' || type === 'error') ? content : undefined
+        return JSON.stringify({ time, type, dataType, size, detail })
+      }).join('\n')
       await invoke('copy_local_text', { text })
-      setNotice('诊断信息已复制')
+      setNotice('已复制诊断摘要，剪贴板预览和微信内容已省略')
     } catch (cause) {
       setError('复制失败。' + errorText(cause))
     }
@@ -106,7 +110,7 @@ export function LogPanel({ logs, onClear }: { logs: LogEntry[]; onClear: () => P
             {showDiagnostics ? '隐藏诊断' : '显示诊断'}
           </Button>
           <Button size="small" disabled={!logs.length} onClick={() => void copyDiagnostics()}>
-            复制诊断信息
+            复制诊断摘要
           </Button>
         </div>
       </div>

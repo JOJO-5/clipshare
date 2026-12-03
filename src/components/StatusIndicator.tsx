@@ -25,7 +25,7 @@ export function connectionPresentation(connection: ConnectionSnapshot | null, er
       ? { phase: 'connected', label: `接收中 · ${connection.peer_count} 台设备` }
       : { phase: 'waiting', label: '等待发送设备' }
   }
-  if (connection.status === 'connected') return { phase: 'connected', label: '已连接 · 双向同步中' }
+  if (connection.status === 'connected') return { phase: 'connected', label: '已连接 · 复制即可发送' }
   if (connection.endpoint?.role === 'server') return { phase: 'waiting', label: '等待另一台设备连接' }
   if (connection.reason.startsWith('connect failed')) return { phase: 'reconnecting', label: '连接失败 · 正在重试' }
   if (connection.reason.includes('retrying')) return { phase: 'reconnecting', label: '连接中断 · 正在重试' }
