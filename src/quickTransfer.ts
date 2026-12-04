@@ -26,8 +26,15 @@ type Snapshot = {
   receiving: boolean
   incoming: IncomingTransfer | null
   explorer: boolean
-  draft: { id: number; path: string } | null
+  draft: { id: number; path: string; destination: SendTarget | null; error: string | null } | null
   recent_target: SendTarget | null
+}
+
+export type QuickPreferences = {
+  directory: string
+  custom_directory: boolean
+  favorites: (SendTarget & { name: string })[]
+  menu_error: string | null
 }
 
 export type QuickFile = {

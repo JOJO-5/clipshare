@@ -18,6 +18,7 @@ use tauri_plugin_shell::ShellExt;
 use crate::config::{AppConfig, SendTarget};
 
 mod batch;
+pub(crate) mod preferences;
 mod resume;
 #[cfg(windows)]
 pub(crate) mod windows_picker;
@@ -126,6 +127,8 @@ pub(crate) struct QuickTransferState {
     receiver: Arc<ReceiverState>,
     outgoing: Arc<Mutex<Option<Outgoing>>>,
     draft: Mutex<Option<QuickDraft>>,
+    #[cfg(windows)]
+    draft_sequence: AtomicU64,
     recent_target: Mutex<Option<SendTarget>>,
     retry_job: Arc<Mutex<Option<resume::Job>>>,
 }
@@ -134,6 +137,8 @@ pub(crate) struct QuickTransferState {
 struct QuickDraft {
     id: u64,
     path: String,
+    destination: Option<SendTarget>,
+    error: Option<String>,
 }
 
 impl QuickTransferState {
@@ -202,10 +207,7 @@ fn changed(app: &AppHandle) {
 }
 
 fn download_folder() -> PathBuf {
-    dirs::download_dir()
-        .unwrap_or_else(crate::config::AppConfig::config_dir)
-        .join("ClipShare")
-        .join("快传")
+    preferences::receive_directory(&AppConfig::load())
 }
 
 #[command]
@@ -214,15 +216,21 @@ pub(crate) fn get_quick_transfer(state: State<'_, QuickTransferState>) -> QuickS
 }
 
 #[cfg(windows)]
-pub(crate) fn open_explorer_draft(app: &AppHandle, path: String) {
+pub(crate) fn open_explorer_draft(app: &AppHandle, launch: crate::explorer_send::QuickLaunch) {
     let Some(state) = app.try_state::<QuickTransferState>() else { return };
+    let destination = launch.destination.as_ref().and_then(|address| {
+        AppConfig::load().quick_favorites.into_iter()
+            .find(|item| item.target.to_string() == *address)
+            .map(|item| item.target)
+    });
+    let error = (launch.destination.is_some() && destination.is_none())
+        .then(|| "这台设备已从常用列表移除，请重新选择目标。".into());
     {
-        let mut draft = state.draft.lock().unwrap();
-        let id = draft.as_ref().map_or(1, |draft| draft.id + 1);
-        *draft = Some(QuickDraft { id, path });
+        let id = state.draft_sequence.fetch_add(1, Ordering::Relaxed) + 1;
+        *state.draft.lock().unwrap() = Some(QuickDraft { id, path: launch.path, destination, error });
     }
     changed(app);
-    crate::tray::show(app);
+    crate::tray::show_quick_transfer(app);
 }
 
 pub(crate) fn restore(app: &AppHandle) -> Result<(), String> {
@@ -333,16 +341,49 @@ pub(crate) fn open_quick_folder(app: AppHandle) -> Result<(), String> {
 
 #[command]
 pub(crate) fn reveal_quick_file(id: u64, app: AppHandle, state: State<'_, QuickTransferState>) -> Result<(), String> {
-    let path = state.receiver.incoming.lock().unwrap().as_ref()
-        .filter(|request| request.view.id == id)
-        .and_then(|request| request.saved_path.clone())
-        .ok_or("找不到本次快传保存的文件。")?;
+    let path = saved_path(&state, id)?;
     if path.is_dir() {
         #[allow(deprecated)]
         return app.shell().open(path.to_string_lossy().as_ref(), None)
             .map_err(|error| error.to_string());
     }
     crate::commands::received::reveal_saved_path(&app, path)
+}
+
+fn saved_path(state: &QuickTransferState, id: u64) -> Result<PathBuf, String> {
+    let path = state.receiver.incoming.lock().unwrap().as_ref()
+        .filter(|request| request.view.id == id)
+        .and_then(|request| request.saved_path.clone())
+        .ok_or("找不到本次快传保存的文件。")?;
+    if !path.is_dir() && !path.is_file() {
+        return Err("此文件或目录已移动或删除。".into());
+    }
+    Ok(path)
+}
+
+fn can_open_document(path: &Path) -> bool {
+    let extension = path.extension().and_then(|value| value.to_str()).unwrap_or_default();
+    matches!(extension.to_ascii_lowercase().as_str(),
+        "txt" | "md" | "pdf" | "csv" | "tsv" | "doc" | "docx" | "xls" | "xlsx" |
+        "ppt" | "pptx" | "odt" | "ods" | "odp" | "png" | "jpg" | "jpeg" | "gif" |
+        "webp" | "bmp" | "tif" | "tiff" | "mp3" | "wav" | "flac" | "mp4" | "mkv" |
+        "mov" | "avi" | "zip" | "rar" | "7z" | "tar" | "gz")
+}
+
+#[command]
+pub(crate) fn open_quick_file(id: u64, app: AppHandle, state: State<'_, QuickTransferState>) -> Result<(), String> {
+    let path = saved_path(&state, id)?;
+    if !path.is_dir() && !can_open_document(&path) {
+        return Err("此类型请先在文件夹中定位，再选择合适的应用打开。".into());
+    }
+    #[allow(deprecated)]
+    app.shell().open(path.to_string_lossy().as_ref(), None).map_err(|error| error.to_string())
+}
+
+#[command]
+pub(crate) fn copy_quick_path(id: u64, app: AppHandle, state: State<'_, QuickTransferState>) -> Result<(), String> {
+    let path = saved_path(&state, id)?;
+    crate::commands::copy_local_text(path.to_string_lossy().into_owned(), app.state())
 }
 
 #[command]
@@ -364,6 +405,25 @@ pub(crate) async fn send_quick_files(
 ) -> Result<QuickSendResult, String> {
     let target = target.normalized()?;
     run_quick_send(app, progress, SendJob::New(paths, target)).await
+}
+
+#[cfg(windows)]
+#[command]
+pub(crate) async fn send_explorer_quick_file(
+    id: u64,
+    progress: Channel<QuickProgress>,
+    app: AppHandle,
+) -> Result<QuickSendResult, String> {
+    let (path, target) = {
+        let state = app.state::<QuickTransferState>();
+        let mut pending = state.draft.lock().unwrap();
+        let draft = pending.as_mut().filter(|draft| draft.id == id)
+            .ok_or("此右键快传请求已被替换。")?;
+        let target = draft.destination.take().ok_or("此右键快传请求已处理。")?;
+        (PathBuf::from(&draft.path), target)
+    };
+    changed(&app);
+    run_quick_send(app, progress, SendJob::New(vec![path], target)).await
 }
 
 #[command]
@@ -1260,6 +1320,24 @@ mod tests {
         cell::RefCell,
         io::{Seek, SeekFrom},
     };
+
+    #[test]
+    fn receive_folder_uses_saved_path_and_legacy_default() {
+        let custom = tempfile::tempdir().unwrap();
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(preferences::receive_directory(&config), preferences::default_directory());
+        config.quick_receive_directory = Some(custom.path().to_owned());
+        let saved: AppConfig = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        assert_eq!(preferences::receive_directory(&saved), custom.path());
+    }
+
+    #[test]
+    fn quick_open_accepts_documents_and_leaves_launchers_to_explorer() {
+        assert!(can_open_document(Path::new("报告.XLSX")));
+        for name in ["报告.pdf.exe", "report.pdf.lnk", "folder.url", "run.cmd", "run.ps1"] {
+            assert!(!can_open_document(Path::new(name)), "{name}");
+        }
+    }
 
     #[test]
     fn the_capability_probe_falls_back_to_an_unmodified_legacy_connection() {

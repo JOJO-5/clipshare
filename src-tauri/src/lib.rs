@@ -74,12 +74,21 @@ pub fn run() {
             quick_transfer::set_quick_receiving,
             quick_transfer::decide_quick_transfer,
             quick_transfer::send_quick_files,
+            #[cfg(windows)]
+            quick_transfer::send_explorer_quick_file,
             quick_transfer::retry_quick_send,
             #[cfg(windows)]
             quick_transfer::windows_picker::pick_quick_paths,
+            #[cfg(windows)]
+            quick_transfer::windows_picker::pick_quick_receive_directory,
+            quick_transfer::preferences::get_quick_preferences,
+            quick_transfer::preferences::set_quick_receive_directory,
+            quick_transfer::preferences::set_quick_favorite,
             quick_transfer::cancel_quick_send,
             quick_transfer::open_quick_folder,
             quick_transfer::reveal_quick_file,
+            quick_transfer::open_quick_file,
+            quick_transfer::copy_quick_path,
             #[cfg(windows)]
             explorer_send::get_explorer_quick_send,
             #[cfg(windows)]
@@ -128,6 +137,10 @@ pub fn run() {
             set_wechat_monitor_enabled,
         ])
         .setup(move |app| {
+            #[cfg(windows)]
+            if let Err(error) = explorer_send::refresh_favorites() {
+                log::warn!("Could not refresh Explorer quick send: {error}");
+            }
             app.manage(tray::QuickMenuItem::new(app.handle())?);
             let menu = tray::menu(app.handle())?;
 

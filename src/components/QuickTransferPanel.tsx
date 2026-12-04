@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Button, Input, Modal, Switch } from 'antd'
@@ -13,6 +13,7 @@ import { NearbyDeviceCard, NearbyDeviceList } from './NearbyDeviceCard'
 import { RemoteDiscovery } from './RemoteDiscovery'
 import {
   fileSize, progressPercent, QUICK_PORT, type QuickFile, type QuickProgress, type QuickSendResult, type useQuickTransfer,
+  type QuickPreferences,
 } from '../quickTransfer'
 
 type Transfer = ReturnType<typeof useQuickTransfer>
@@ -157,17 +158,23 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   const [explorerEnabled, setExplorerEnabled] = useState<boolean>()
   const [changingExplorer, setChangingExplorer] = useState(false)
   const [explorerError, setExplorerError] = useState('')
+  const [preferences, setPreferences] = useState<QuickPreferences>()
+  const [savingPreference, setSavingPreference] = useState(false)
+  const [favoriteName, setFavoriteName] = useState<string>()
+  const [directoryInput, setDirectoryInput] = useState<string>()
+  const [copiedPathId, setCopiedPathId] = useState<number>()
   const appliedDraft = useRef<number>()
   const { scan } = nearby
   const devices = nearby.devices.filter(device => device.quick_port)
-  const target = parseAddress(address, QUICK_PORT)
+  const target = useMemo(() => parseAddress(address, QUICK_PORT), [address])
   const selectedAddress = target && displayAddress(target)
   const selectedDevice = devices.find(device => `${device.ip}:${device.quick_port}` === selectedAddress)
-  const selectedName = selectedDevice && (selectedDevice.name.trim() || 'ClipShare')
+  const selectedFavorite = preferences?.favorites.find(item => displayAddress(item) === selectedAddress)
+  const selectedName = selectedFavorite?.name || (selectedDevice && (selectedDevice.name.trim() || 'ClipShare'))
   const sending = outgoing !== undefined && outgoing.phase !== 'complete' && outgoing.phase !== 'interrupted'
-  const recentAddress = state.recent_target && displayAddress(state.recent_target)
+  const recentAddress = state.recent_target ? displayAddress(state.recent_target) : undefined
   const typedPath = manualPath.trim().replace(/^"(.*)"$/, '$1')
-  const selection = Array.from(new Set(typedPath ? [...paths, typedPath] : paths))
+  const selection = useMemo(() => Array.from(new Set(typedPath ? [...paths, typedPath] : paths)), [paths, typedPath])
 
   const addPaths = useCallback((items: string[]) => {
     if (!items.length) return
@@ -177,14 +184,46 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   }, [])
 
   useEffect(() => {
-    if (!state.draft || sending || appliedDraft.current === state.draft.id) return
-    appliedDraft.current = state.draft.id
-    setPaths([state.draft.path])
-    setManualPath('')
-    if (recentAddress) setAddress(recentAddress)
-    setOutgoing(undefined)
+    let active = true
+    void invoke<QuickPreferences>('get_quick_preferences').then(value => {
+      if (active) setPreferences(value)
+    }).catch(cause => { if (active) setError(errorText(cause)) })
+    return () => { active = false }
+  }, [])
+
+  const savePreference = async (update: () => Promise<QuickPreferences | undefined>) => {
+    setSavingPreference(true)
     setError('')
-  }, [state.draft, sending, recentAddress])
+    try {
+      const updated = await update()
+      if (updated) {
+        setPreferences(updated)
+        if (updated.menu_error) setError(updated.menu_error)
+      }
+    } catch (cause) {
+      setError(errorText(cause))
+    } finally {
+      setSavingPreference(false)
+    }
+  }
+
+  const chooseDirectory = () => {
+    if (!state.explorer) {
+      setDirectoryInput(preferences?.directory ?? '')
+      return
+    }
+    void savePreference(async () => {
+      const path = await invoke<string | null>('pick_quick_receive_directory')
+      if (path) return invoke<QuickPreferences>('set_quick_receive_directory', { path })
+    })
+  }
+
+  const saveFavorite = (item: NonNullable<typeof target>, name: string | null) =>
+    savePreference(async () => {
+      const result = await invoke<QuickPreferences>('set_quick_favorite', { target: item, name })
+      setFavoriteName(undefined)
+      return result
+    })
 
   useEffect(() => {
     if (!active || !state.explorer) return
@@ -252,9 +291,9 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
     }
   }, [active, sending, addPaths])
 
-  const send = async (retry?: { id: number[]; index?: number }) => {
-    if (sending || picking || (!retry && !selection.length)) return
-    if (!retry && !target) {
+  const send = useCallback(async (retry?: { id: number[]; index?: number }, explorerId?: number) => {
+    if (sending || picking || (!retry && explorerId === undefined && !selection.length)) return
+    if (!retry && explorerId === undefined && !target) {
       setError('请选择附近设备，或输入有效的快传地址。')
       return
     }
@@ -295,7 +334,9 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
       })
       const result = retry
         ? await invoke<QuickSendResult>('retry_quick_send', { id: retry.id, file: retry.index ?? null, progress: channel })
-        : await invoke<QuickSendResult>('send_quick_files', { paths: selection, target, progress: channel })
+        : explorerId === undefined
+          ? await invoke<QuickSendResult>('send_quick_files', { paths: selection, target, progress: channel })
+          : await invoke<QuickSendResult>('send_explorer_quick_file', { id: explorerId, progress: channel })
       setOutgoing(previous => ({
         files: result.files ? Object.fromEntries(result.files.map(file => [file.index, file])) : previous?.files ?? {},
         progress: previous?.progress,
@@ -309,11 +350,28 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
     } finally {
       listening = false
     }
-  }
+  }, [sending, picking, selection, target])
+
+  useEffect(() => {
+    const draft = state.draft
+    if (!active || !draft || sending || picking || appliedDraft.current === draft.id) return
+    appliedDraft.current = draft.id
+    setPaths([draft.path])
+    setManualPath('')
+    const address = draft.destination ? displayAddress(draft.destination) : draft.error ? '' : recentAddress
+    if (address !== undefined) setAddress(address)
+    if (draft.destination) {
+      void send(undefined, draft.id)
+    } else {
+      setOutgoing(undefined)
+      setError(draft.error ?? '')
+    }
+  }, [active, state.draft, sending, picking, recentAddress, send])
 
   const selectAddress = (value: string) => {
     if (value === address) return
     setAddress(value)
+    setFavoriteName(undefined)
     setOutgoing(undefined)
     setError('')
   }
@@ -332,6 +390,15 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   }
 
   const openFolder = () => { void invoke('open_quick_folder').catch(cause => setError(errorText(cause))) }
+  const receiptAction = async (command: string, id: number) => {
+    setError('')
+    try {
+      await invoke(command, { id })
+      if (command === 'copy_quick_path') setCopiedPathId(id)
+    } catch (cause) {
+      setError(errorText(cause))
+    }
+  }
   const incoming = state.incoming
   const sendLabel = {
     starting: '正在准备快传',
@@ -432,7 +499,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
                   disabled={explorerEnabled === undefined} loading={changingExplorer}
                   onChange={enabled => void changeExplorer(enabled)} />
               </div>
-              {explorerEnabled && <p className="hint">右键一个文件或文件夹，选择「使用 ClipShare 快传」。</p>}
+              {explorerEnabled && <p className="hint">右键文件或文件夹，可选「使用 ClipShare 快传」或从「ClipShare 发送到常用设备」直接发起快传。</p>}
               {explorerError && <p className="action-error" role="alert">{explorerError}</p>}
             </>
           )}
@@ -469,6 +536,28 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <label htmlFor="quick-address">快传地址</label>
           <Input id="quick-address" value={address} placeholder="例如 192.168.1.42:9528"
             readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => selectAddress(event.target.value)} />
+          {preferences && target && favoriteName === undefined && <Button size="small" disabled={sending || savingPreference}
+            onClick={() => setFavoriteName(selectedName || displayAddress(target))}>
+            {selectedFavorite ? '修改常用设备名称' : '设为常用设备'}
+          </Button>}
+          {target && favoriteName !== undefined && <div className="quick-preference-actions">
+            <Input aria-label="常用设备名称" value={favoriteName} maxLength={48}
+              onChange={event => setFavoriteName(event.target.value)} disabled={savingPreference} />
+            <Button size="small" disabled={!favoriteName.trim() || sending || savingPreference}
+              onClick={() => void saveFavorite(target, favoriteName)}>保存设备</Button>
+            <Button size="small" disabled={savingPreference} onClick={() => setFavoriteName(undefined)}>取消</Button>
+          </div>}
+          {!!preferences?.favorites.length && <div className="quick-favorites">
+            <strong>常用设备</strong>
+            {preferences.favorites.map(device => <div className="quick-preference-actions" key={displayAddress(device)}>
+              <Button size="small" title={displayAddress(device)} aria-pressed={displayAddress(device) === selectedAddress}
+                disabled={sending} onClick={() => selectAddress(displayAddress(device))}>
+                {device.name}
+              </Button>
+              <Button size="small" type="text" aria-label={`移除常用设备 ${device.name}`}
+                disabled={savingPreference} onClick={() => void saveFavorite(device, null)}>移除</Button>
+            </div>)}
+          </div>}
           {recentAddress && selectedAddress !== recentAddress && (
             <Button size="small" disabled={sending} onClick={() => selectAddress(recentAddress)}>
               最近目标 · {recentAddress}
@@ -495,6 +584,25 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <Switch aria-label="开启快传接收" checked={state.receiving} loading={changing} onChange={enabled => void setReceiving(enabled)} />
         </div>
         <p className="hint">开关会在重启后恢复。新请求从系统托盘确认，已确认的快传可继续传输。</p>
+        {preferences && <div className="quick-receipt">
+          <strong>接收目录</strong>
+          <p className="hint quick-filename">{preferences.directory}</p>
+          <div className="quick-preference-actions">
+            <Button size="small" disabled={savingPreference} onClick={chooseDirectory}>更改接收目录</Button>
+            {preferences.custom_directory && <Button size="small" disabled={savingPreference} onClick={() =>
+              void savePreference(() => invoke<QuickPreferences>('set_quick_receive_directory', { path: null }))}>恢复默认</Button>}
+          </div>
+          {directoryInput !== undefined && <div className="quick-preference-actions">
+            <Input aria-label="新的接收目录" value={directoryInput} disabled={savingPreference}
+              onChange={event => setDirectoryInput(event.target.value)} />
+            <Button size="small" disabled={!directoryInput.trim() || savingPreference} onClick={() => void savePreference(async () => {
+              const updated = await invoke<QuickPreferences>('set_quick_receive_directory', { path: directoryInput.trim() })
+              setDirectoryInput(undefined)
+              return updated
+            })}>保存目录</Button>
+            <Button size="small" disabled={savingPreference} onClick={() => setDirectoryInput(undefined)}>取消</Button>
+          </div>}
+        </div>}
         {state.receiving && receiveAddresses.length > 0 && (
           <p className="hint">本机快传地址 {receiveAddresses.map(ip => `${ip}:${QUICK_PORT}`).join(' · ')}</p>
         )}
@@ -517,10 +625,15 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           {incoming.phase === 'interrupted' && <p className="hint" role="status">{incoming.detail || '等待发送方继续传输'}</p>}
           {incoming.phase === 'complete' && <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />}
           {incoming.can_reveal && incoming.phase !== 'receiving' &&
-            <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />}
-              onClick={() => void invoke('reveal_quick_file', { id: incoming.id }).catch(cause => setError(errorText(cause)))}>
-              {incoming.file.batch ? '打开批次目录' : '在文件夹中显示'}
-            </Button>
+            <div className="quick-preference-actions">
+              {!incoming.file.batch && <Button size="small" onClick={() => void receiptAction('open_quick_file', incoming.id)}>打开文件</Button>}
+              <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />}
+                onClick={() => void receiptAction('reveal_quick_file', incoming.id)}>
+                {incoming.file.batch ? '打开批次目录' : '在文件夹中显示'}
+              </Button>
+              <Button size="small" onClick={() => void receiptAction('copy_quick_path', incoming.id)}>复制路径</Button>
+              {copiedPathId === incoming.id && <span className="hint" role="status">已复制路径</span>}
+            </div>
           }
           {incoming.phase === 'declined' && <p className="hint" role="status">已拒绝接收</p>}
           {incoming.phase === 'failed' && <p className="action-error" role="alert">{incoming.detail ?? '接收失败'}</p>}

@@ -188,6 +188,8 @@ async fn write_preferences(
             config.last_quick_source = saved.last_quick_source;
             config.last_quick_destination.clone_from(&saved.last_quick_destination);
             config.quick_receiving = saved.quick_receiving;
+            config.quick_receive_directory.clone_from(&saved.quick_receive_directory);
+            config.quick_favorites.clone_from(&saved.quick_favorites);
             config.inbox_auto_copy = saved.inbox_auto_copy;
             config.inbox_shortcut.clone_from(&saved.inbox_shortcut);
             config.inbox_pins.clone_from(&saved.inbox_pins);

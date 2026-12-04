@@ -19,12 +19,27 @@ pub(crate) async fn pick_quick_paths(
     folders: bool,
     window: WebviewWindow,
 ) -> Result<Vec<String>, String> {
+    pick_paths(folders, false, window).await
+}
+
+#[command]
+pub(crate) async fn pick_quick_receive_directory(
+    window: WebviewWindow,
+) -> Result<Option<String>, String> {
+    Ok(pick_paths(true, true, window).await?.into_iter().next())
+}
+
+async fn pick_paths(
+    folders: bool,
+    destination: bool,
+    window: WebviewWindow,
+) -> Result<Vec<String>, String> {
     let owner = window.hwnd().map_err(|error| error.to_string())?.0 as usize;
     let (send, receive) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("clipshare-file-picker".into())
         .spawn(move || {
-            let _ = send.send(pick(HWND(owner as _), folders));
+            let _ = send.send(pick(HWND(owner as _), folders, destination));
         })
         .map_err(|error| error.to_string())?;
     receive
@@ -33,7 +48,7 @@ pub(crate) async fn pick_quick_paths(
         .map_err(|error| error.to_string())
 }
 
-fn pick(owner: HWND, folders: bool) -> windows::core::Result<Vec<String>> {
+fn pick(owner: HWND, folders: bool, destination: bool) -> windows::core::Result<Vec<String>> {
     struct Apartment;
     impl Drop for Apartment {
         fn drop(&mut self) {
@@ -46,13 +61,17 @@ fn pick(owner: HWND, folders: bool) -> windows::core::Result<Vec<String>> {
         let _apartment = Apartment;
         let dialog: IFileOpenDialog =
             CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-        let mut options =
-            dialog.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+        let mut options = dialog.GetOptions()? | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST;
+        if !destination {
+            options |= FOS_ALLOWMULTISELECT;
+        }
         if folders {
             options |= FOS_PICKFOLDERS;
         }
         dialog.SetOptions(options)?;
-        dialog.SetTitle(if folders {
+        dialog.SetTitle(if destination {
+            w!("选择快传接收目录")
+        } else if folders {
             w!("选择要快传的文件夹")
         } else {
             w!("选择要快传的文件")

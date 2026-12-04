@@ -48,6 +48,10 @@ pub struct AppConfig {
     pub(crate) last_quick_destination: Option<SendTarget>,
     #[serde(default)]
     pub(crate) quick_receiving: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) quick_receive_directory: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quick_favorites: Vec<SavedTarget>,
     #[serde(default = "default_true")]
     pub(crate) inbox_auto_copy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +196,8 @@ impl Default for AppConfig {
             last_quick_source: None,
             last_quick_destination: None,
             quick_receiving: false,
+            quick_receive_directory: None,
+            quick_favorites: Vec::new(),
             inbox_auto_copy: true,
             inbox_shortcut: None,
             inbox_pins: Vec::new(),

@@ -1096,6 +1096,9 @@ body {
 }
 .quick-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .quick-receipt { display: grid; gap: 7px; padding-top: 7px; border-top: 1px solid var(--line); }
+.quick-preference-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 8px; }
+.quick-preference-actions .ant-input { flex: 1 1 160px; width: auto; min-width: 0; }
+.quick-favorites { display: grid; gap: 6px; }
 .quick-file-details {
   padding: 8px 10px;
   border: 1px solid var(--line);
