@@ -37,17 +37,21 @@ windows = { version = "0.58", features = [
     "Win32_System_Threading",
     "Win32_Graphics_Gdi",
     "Win32_UI_Shell",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Accessibility",
     "Win32_UI_WindowsAndMessaging",
     "Win32_System_Com",
 ] }
 uiautomation = { version = "=0.23.0", default-features = false, features = ["control", "event", "input", "process"] }
 winreg = "0.55"
+win7-notifications = { version = "=0.4.5", optional = true }
+tauri-plugin-single-instance = "=2.4.5"
+tauri-winrt-notification = "=0.7.3"
 
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]
-win7-compat = []
+win7-compat = ["dep:win7-notifications"]
 
 [patch.crates-io]
 webview2-com-sys = { path = "vendor/webview2-com-sys-0.38.2-win7" }

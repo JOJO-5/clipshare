@@ -1,9 +1,10 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
 import { Button, Input, Modal, Switch } from 'antd'
 import {
-  CheckOutlined, ClockCircleOutlined, FolderOpenOutlined, InboxOutlined, SearchOutlined, SendOutlined,
+  CheckOutlined, ClockCircleOutlined, CloseOutlined, FileAddOutlined, FolderOpenOutlined,
+  InboxOutlined, SearchOutlined, SendOutlined,
 } from '@ant-design/icons'
 import { displayAddress, errorText, parseAddress } from '../connection'
 import { useNearby } from '../nearby'
@@ -14,6 +15,10 @@ import { fileSize, progressPercent, QUICK_PORT, type QuickProgress, type useQuic
 
 type Transfer = ReturnType<typeof useQuickTransfer>
 type OutgoingTransfer = { phase: 'starting' | RadarTransferPhase; progress?: QuickProgress }
+
+function itemName(path: string) {
+  return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
+}
 
 function TransferFeedback({ label, detail, phase, percent, receiving }: {
   label: string
@@ -45,6 +50,7 @@ export function QuickTransferRequest({ incoming }: { incoming: Transfer['state']
   const [error, setError] = useState('')
   const [deciding, setDeciding] = useState(false)
   const id = incoming?.id
+  const batch = incoming?.file.batch
 
   useEffect(() => { setError('') }, [id])
 
@@ -65,7 +71,7 @@ export function QuickTransferRequest({ incoming }: { incoming: Transfer['state']
     <Modal
       open={incoming?.phase === 'waiting'}
       title="收到快传请求"
-      okText="接收文件"
+      okText={batch ? '接收整批' : '接收文件'}
       cancelText="拒绝"
       confirmLoading={deciding}
       onOk={() => void decide(true)}
@@ -75,6 +81,13 @@ export function QuickTransferRequest({ incoming }: { incoming: Transfer['state']
       {incoming && <>
         <p className="quick-filename">{incoming.file.name}</p>
         <p className="hint">来自 {incoming.peer} · {fileSize(incoming.file.bytes)}</p>
+        {batch && <>
+          <p className="hint">{batch.files} 个文件 · {batch.directories} 个文件夹</p>
+          <ul className="quick-request-items">
+            {(batch.root_count > 1 ? batch.roots : []).map(name => <li key={name}>{name}</li>)}
+          </ul>
+          {batch.root_count > batch.roots.length && <p className="hint">另有 {batch.root_count - batch.roots.length} 个项目</p>}
+        </>}
       </>}
       {error && <p className="action-error" role="alert">{error}</p>}
     </Modal>
@@ -84,13 +97,19 @@ export function QuickTransferRequest({ incoming }: { incoming: Transfer['state']
 export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; active: boolean }) {
   const { state, refresh } = transfer
   const nearby = useNearby()
-  const [path, setPath] = useState('')
+  const [paths, setPaths] = useState<string[]>([])
+  const [manualPath, setManualPath] = useState('')
+  const [picking, setPicking] = useState(false)
   const [address, setAddress] = useState('')
   const [dragging, setDragging] = useState(false)
   const [changing, setChanging] = useState(false)
   const [receiveAddresses, setReceiveAddresses] = useState<string[]>([])
   const [outgoing, setOutgoing] = useState<OutgoingTransfer>()
   const [error, setError] = useState('')
+  const [explorerEnabled, setExplorerEnabled] = useState<boolean>()
+  const [changingExplorer, setChangingExplorer] = useState(false)
+  const [explorerError, setExplorerError] = useState('')
+  const appliedDraft = useRef<number>()
   const { scan } = nearby
   const devices = nearby.devices.filter(device => device.quick_port)
   const target = parseAddress(address, QUICK_PORT)
@@ -98,6 +117,60 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   const selectedDevice = devices.find(device => `${device.ip}:${device.quick_port}` === selectedAddress)
   const selectedName = selectedDevice && (selectedDevice.name.trim() || 'ClipShare')
   const sending = outgoing !== undefined && outgoing.phase !== 'complete'
+  const recentAddress = state.recent_target && displayAddress(state.recent_target)
+  const typedPath = manualPath.trim().replace(/^"(.*)"$/, '$1')
+  const selection = Array.from(new Set(typedPath ? [...paths, typedPath] : paths))
+
+  const addPaths = useCallback((items: string[]) => {
+    if (!items.length) return
+    setPaths(current => Array.from(new Set([...current, ...items])))
+    setOutgoing(undefined)
+    setError('')
+  }, [])
+
+  useEffect(() => {
+    if (!state.draft || sending || appliedDraft.current === state.draft.id) return
+    appliedDraft.current = state.draft.id
+    setPaths([state.draft.path])
+    setManualPath('')
+    if (recentAddress) setAddress(recentAddress)
+    setOutgoing(undefined)
+    setError('')
+  }, [state.draft, sending, recentAddress])
+
+  useEffect(() => {
+    if (!active || !state.explorer) return
+    let disposed = false
+    void invoke<boolean>('get_explorer_quick_send').then(value => {
+      if (!disposed) setExplorerEnabled(value)
+    }).catch(cause => {
+      if (!disposed) setExplorerError(errorText(cause))
+    })
+    return () => { disposed = true }
+  }, [active, state.explorer])
+
+  const changeExplorer = async (enabled: boolean) => {
+    setChangingExplorer(true)
+    setExplorerError('')
+    try {
+      setExplorerEnabled(await invoke<boolean>('set_explorer_quick_send', { enabled }))
+    } catch (cause) {
+      setExplorerError(errorText(cause))
+    } finally {
+      setChangingExplorer(false)
+    }
+  }
+
+  const pick = async (folders: boolean) => {
+    setPicking(true)
+    try {
+      addPaths(await invoke<string[]>('pick_quick_paths', { folders }))
+    } catch (cause) {
+      setError(errorText(cause))
+    } finally {
+      setPicking(false)
+    }
+  }
 
   useEffect(() => {
     if (!active) return
@@ -120,14 +193,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
     void getCurrentWebview().onDragDropEvent(({ payload }) => {
       if (disposed) return
       setDragging(payload.type === 'enter' || payload.type === 'over')
-      if (payload.type !== 'drop' || !payload.paths.length) return
-      setOutgoing(undefined)
-      if (payload.paths.length === 1) {
-        setError('')
-        setPath(payload.paths[0])
-      } else {
-        setError('请一次拖入一个文件。')
-      }
+      if (payload.type === 'drop') addPaths(payload.paths)
     }).then(unlisten => {
       if (disposed) unlisten()
       else stop = unlisten
@@ -136,10 +202,10 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
       disposed = true
       stop?.()
     }
-  }, [active, sending])
+  }, [active, sending, addPaths])
 
   const send = async () => {
-    if (!path.trim() || sending) return
+    if (!selection.length || sending || picking) return
     if (!target) {
       setError('请选择附近设备，或输入有效的快传地址。')
       return
@@ -153,7 +219,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
         const phase = progress.waiting ? 'waiting' : progress.sent === progress.total ? 'saving' : 'transferring'
         setOutgoing({ phase, progress })
       })
-      await invoke('send_quick_file', { path: path.trim(), target, progress: channel })
+      await invoke('send_quick_files', { paths: selection, target, progress: channel })
       setOutgoing({ phase: 'complete' })
     } catch (cause) {
       setOutgoing(undefined)
@@ -185,9 +251,8 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
 
   const openFolder = () => { void invoke('open_quick_folder').catch(cause => setError(errorText(cause))) }
   const incoming = state.incoming
-  const filename = path.split(/[\\/]/).pop()
   const sendLabel = {
-    starting: '正在连接目标设备',
+    starting: '正在准备快传',
     waiting: '等待对方确认',
     transferring: '正在发送',
     saving: '等待对方保存',
@@ -199,7 +264,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
       <header className="quick-heading">
         <div>
           <h2>文件快传</h2>
-          <p className="hint">手动发送大文件，接收方确认后开始传输。</p>
+          <p className="hint">文件和文件夹可以一起发送，接收方只需确认一次。</p>
         </div>
         <Button icon={<FolderOpenOutlined aria-hidden="true" />} onClick={openFolder}>接收目录</Button>
       </header>
@@ -209,12 +274,46 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <h3 id="quick-file-heading">发送文件</h3>
           <div className="quick-drop" data-dragging={dragging}>
             <InboxOutlined aria-hidden="true" />
-            <span className="quick-filename" title={filename}>{filename || '拖入一个文件'}</span>
+            <span>{paths.length ? '继续拖入文件或文件夹' : '拖入文件或文件夹'}</span>
           </div>
-          <label htmlFor="quick-path">文件路径</label>
-          <Input id="quick-path" value={path} placeholder="也可以粘贴完整文件路径"
+          {state.explorer && <div className="quick-pickers">
+            <Button size="small" icon={<FileAddOutlined aria-hidden="true" />} disabled={sending || picking}
+              onClick={() => void pick(false)}>选择文件</Button>
+            <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />} disabled={sending || picking}
+              onClick={() => void pick(true)}>选择文件夹</Button>
+          </div>}
+          {paths.length > 0 && <>
+            <div className="quick-heading">
+              <span className="hint">已选 {paths.length} 项</span>
+              <Button type="text" size="small" disabled={sending} onClick={() => {
+                setPaths([])
+                setManualPath('')
+                setOutgoing(undefined)
+                setError('')
+              }}>清空</Button>
+            </div>
+            <ul className="quick-selection" aria-label="待发送项目">
+              {paths.map(path => (
+                <li key={path}>
+                  <span title={path}>{itemName(path)}</span>
+                  <Button type="text" size="small" icon={<CloseOutlined aria-hidden="true" />} disabled={sending}
+                    aria-label={`移除 ${itemName(path)}`} onClick={() => {
+                      setPaths(current => current.filter(item => item !== path))
+                      setOutgoing(undefined)
+                      setError('')
+                    }} />
+                </li>
+              ))}
+            </ul>
+          </>}
+          <label htmlFor="quick-path">手动添加路径</label>
+          <Input id="quick-path" value={manualPath} placeholder="可粘贴完整文件或文件夹路径" onPressEnter={() => {
+            if (!typedPath || sending) return
+            addPaths([typedPath])
+            setManualPath('')
+          }}
             readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => {
-              setPath(event.target.value)
+              setManualPath(event.target.value)
               setOutgoing(undefined)
               setError('')
             }} />
@@ -229,6 +328,18 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
               percent={outgoing.progress && !outgoing.progress.waiting
                 ? progressPercent(outgoing.progress.sent, outgoing.progress.total) : undefined}
             />
+          )}
+          {state.explorer && (
+            <>
+              <div className="quick-heading">
+                <label htmlFor="quick-explorer">资源管理器右键发送</label>
+                <Switch id="quick-explorer" checked={explorerEnabled ?? false}
+                  disabled={explorerEnabled === undefined} loading={changingExplorer}
+                  onChange={enabled => void changeExplorer(enabled)} />
+              </div>
+              {explorerEnabled && <p className="hint">右键一个文件或文件夹，选择「使用 ClipShare 快传」。</p>}
+              {explorerError && <p className="action-error" role="alert">{explorerError}</p>}
+            </>
           )}
         </section>
 
@@ -262,13 +373,20 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <label htmlFor="quick-address">快传地址</label>
           <Input id="quick-address" value={address} placeholder="例如 192.168.1.42:9528"
             readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => selectAddress(event.target.value)} />
+          {recentAddress && selectedAddress !== recentAddress && (
+            <Button size="small" disabled={sending} onClick={() => selectAddress(recentAddress)}>
+              最近目标 · {recentAddress}
+            </Button>
+          )}
         </section>
       </div>
 
       <div className="quick-actions">
         {sending && <Button onClick={() => void invoke('cancel_quick_send').catch(cause => setError(errorText(cause)))}>取消发送</Button>}
         <Button type="primary" icon={<SendOutlined aria-hidden="true" />} loading={sending}
-          disabled={!path.trim() || !address.trim()} onClick={() => void send()}>发送文件</Button>
+          disabled={!selection.length || !address.trim() || picking} onClick={() => void send()}>
+          {selection.length > 1 ? `发送 ${selection.length} 项` : '发送文件'}
+        </Button>
       </div>
       {error && <p className="action-error" role="alert">{error}</p>}
 
@@ -277,18 +395,27 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <h3 id="quick-receive-heading">快传接收</h3>
           <Switch aria-label="开启快传接收" checked={state.receiving} loading={changing} onChange={enabled => void setReceiving(enabled)} />
         </div>
-        <p className="hint">开启后可在同一局域网被发现，每次接收都需确认。端口 {QUICK_PORT}。</p>
+        <p className="hint">开关会在重启后恢复。收到文件时从系统托盘查看，每次接收都需确认。</p>
         {state.receiving && receiveAddresses.length > 0 && (
           <p className="hint">本机快传地址 {receiveAddresses.map(ip => `${ip}:${QUICK_PORT}`).join(' · ')}</p>
         )}
         {incoming && incoming.phase !== 'waiting' && <div className="quick-receipt">
           <strong className="quick-filename">{incoming.file.name}</strong>
+          {incoming.file.batch && <p className="hint">
+            {incoming.file.batch.files} 个文件 · {incoming.file.batch.directories} 个文件夹
+          </p>}
           {incoming.phase === 'receiving' && <TransferFeedback
             receiving label="正在接收" phase="moving"
             detail={`${fileSize(incoming.received)} / ${fileSize(incoming.file.bytes)}`}
             percent={progressPercent(incoming.received, incoming.file.bytes)}
           />}
-          {incoming.phase === 'complete' && <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />}
+          {incoming.phase === 'complete' && <>
+            <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />
+            <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />}
+              onClick={() => void invoke('reveal_quick_file', { id: incoming.id }).catch(cause => setError(errorText(cause)))}>
+              {incoming.file.batch ? '打开批次目录' : '在文件夹中显示'}
+            </Button>
+          </>}
           {incoming.phase === 'declined' && <p className="hint" role="status">已拒绝接收</p>}
           {incoming.phase === 'failed' && <p className="action-error" role="alert">{incoming.detail ?? '接收失败'}</p>}
         </div>}

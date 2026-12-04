@@ -3,9 +3,12 @@ import ReactDOM from 'react-dom/client'
 import { ConfigProvider, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import App from './App'
+import { ClipboardInbox } from './components/ClipboardInbox'
 import './index.css'
 
 const colorModeKey = 'clipshare.color-mode'
+const view = new URLSearchParams(window.location.search)
+const inboxView = view.get('view') === 'inbox'
 type ColorMode = 'dark' | 'light'
 
 function readColorMode(): ColorMode {
@@ -22,12 +25,25 @@ function Root() {
 
   useLayoutEffect(() => {
     document.documentElement.dataset.colorMode = mode
+    if (inboxView) return
     try {
       window.localStorage.setItem(colorModeKey, mode)
     } catch {
       // The theme still applies for this session if local storage is unavailable.
     }
   }, [mode])
+
+  useLayoutEffect(() => {
+    if (!inboxView) return
+    document.documentElement.dataset.inboxView = view.get('acrylic') === '1' ? 'acrylic' : 'solid'
+    const syncTheme = (event: StorageEvent) => {
+      if (event.key === colorModeKey) setMode(readColorMode())
+    }
+    window.addEventListener('storage', syncTheme)
+    return () => window.removeEventListener('storage', syncTheme)
+  }, [])
+
+  if (inboxView) return <ClipboardInbox />
 
   return (
     <ConfigProvider locale={zhCN} button={{ autoInsertSpace: false }} theme={{

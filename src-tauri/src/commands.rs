@@ -121,15 +121,16 @@ pub struct AppState {
 
 impl Default for AppState {
     fn default() -> Self {
+        let config = AppConfig::load();
         Self {
             network: Arc::new(Mutex::new(NetworkManager::new())),
             logs: Arc::new(Mutex::new(RecentLogs::default())),
             clipboard_listener: Mutex::new(None),
             clipboard_suppression: Arc::new(ClipboardSuppression::new()),
-            receive_history: Arc::new(Mutex::new(ReceiveHistory::default())),
+            receive_history: Arc::new(Mutex::new(ReceiveHistory::from_config(&config))),
             manual_send: manual::ManualSendState::default(),
             push: push::PushState::default(),
-            minimize_to_tray: AtomicBool::new(AppConfig::load().minimize_to_tray),
+            minimize_to_tray: AtomicBool::new(config.minimize_to_tray),
             wechat_monitor: Mutex::new(None),
             wechat_refresh: Mutex::new(()),
             wechat_tracker: Arc::new(Mutex::new(MessageTracker::with_pending(
@@ -185,6 +186,10 @@ async fn write_preferences(
             config.remote_discovery.clone_from(&saved.remote_discovery);
             config.last_quick_target = saved.last_quick_target;
             config.last_quick_source = saved.last_quick_source;
+            config.last_quick_destination.clone_from(&saved.last_quick_destination);
+            config.quick_receiving = saved.quick_receiving;
+            config.inbox_auto_copy = saved.inbox_auto_copy;
+            config.inbox_pins.clone_from(&saved.inbox_pins);
             config.discovery_id = saved.discovery_id;
             config.paired_receivers.clone_from(&saved.paired_receivers);
             config.pairing_keys.clone_from(&saved.pairing_keys);

@@ -1,8 +1,11 @@
 pub mod clipboard;
 pub mod commands;
 pub mod config;
+#[cfg(windows)]
+mod explorer_send;
 pub mod autostart;
 pub mod logger;
+mod inbox_window;
 pub mod network;
 mod nearby;
 pub mod protocol;
@@ -21,7 +24,6 @@ use tauri::{
     Manager,
     WindowEvent,
     tray::{TrayIconBuilder, MouseButton, MouseButtonState},
-    image::Image,
 };
 
 pub fn run() {
@@ -32,12 +34,20 @@ pub fn run() {
         std::process::exit(1);
     }
 
-    let start_minimized = std::env::args().any(|argument| argument == "--minimized");
+    let args: Vec<_> = std::env::args().collect();
+    let start_minimized = args.iter().any(|argument| argument == "--minimized");
 
-    #[cfg(not(feature = "win7-compat"))]
-    let builder = tauri::Builder::default().plugin(tauri_plugin_notification::init());
-    #[cfg(feature = "win7-compat")]
     let builder = tauri::Builder::default();
+    #[cfg(windows)]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
+        if let Some(path) = explorer_send::selected_file(&args) {
+            quick_transfer::open_explorer_draft(app, path);
+        } else if !args.iter().any(|arg| arg == "--minimized") {
+            tray::show(app);
+        }
+    }));
+    #[cfg(not(feature = "win7-compat"))]
+    let builder = builder.plugin(tauri_plugin_notification::init());
 
     #[cfg(windows)]
     let builder = builder
@@ -47,6 +57,7 @@ pub fn run() {
     builder
         .plugin(tauri_plugin_shell::init())
         .manage(AppState::default())
+        .manage(inbox_window::InboxWindow::default())
         .manage(quick_transfer::QuickTransferState::default())
         .manage(nearby::pairing::PairingState::default())
         .invoke_handler(tauri::generate_handler![
@@ -62,11 +73,24 @@ pub fn run() {
             quick_transfer::get_quick_transfer,
             quick_transfer::set_quick_receiving,
             quick_transfer::decide_quick_transfer,
-            quick_transfer::send_quick_file,
+            quick_transfer::send_quick_files,
+            #[cfg(windows)]
+            quick_transfer::windows_picker::pick_quick_paths,
             quick_transfer::cancel_quick_send,
             quick_transfer::open_quick_folder,
+            quick_transfer::reveal_quick_file,
+            #[cfg(windows)]
+            explorer_send::get_explorer_quick_send,
+            #[cfg(windows)]
+            explorer_send::set_explorer_quick_send,
             copy_local_text,
             copy_received_clipboard,
+            commands::received::inbox::get_clipboard_inbox,
+            commands::received::inbox::copy_clipboard_inbox_item,
+            commands::received::inbox::toggle_clipboard_inbox_pin,
+            commands::received::inbox::set_clipboard_inbox_auto_copy,
+            commands::received::inbox::reveal_clipboard_inbox_file,
+            inbox_window::close_clipboard_inbox,
             commands::received::reveal_received_file,
             updates::get_update_info,
             updates::open_release_downloads,
@@ -99,16 +123,17 @@ pub fn run() {
             set_wechat_monitor_enabled,
         ])
         .setup(move |app| {
+            app.manage(tray::QuickMenuItem::new(app.handle())?);
             let menu = tray::menu(app.handle())?;
 
             // Load icon
-            let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))
-                .unwrap_or_else(|_| Image::from_bytes(&[]).unwrap());
+            let icon = tray::icon(false)?;
 
             // Create tray icon
             let _tray = TrayIconBuilder::with_id(tray::ID)
                 .icon(icon)
                 .menu(&menu)
+                .show_menu_on_left_click(false)
                 .tooltip("ClipShare 剪贴板共享")
                 .on_menu_event(|app, event| {
                     tray::handle(app, event.id.as_ref());
@@ -116,9 +141,10 @@ pub fn run() {
                 .on_tray_icon_event(|tray, event| {
                     if let tauri::tray::TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                         let app = tray.app_handle();
-                        if let Some(window) = app.get_webview_window("main") {
-                            let _ = window.show();
-                            let _ = window.set_focus();
+                        if app.state::<quick_transfer::QuickTransferState>().pending().is_some() {
+                            tray::show_quick_transfer(app);
+                        } else {
+                            tray::show(app);
                         }
                     }
                 })
@@ -130,6 +156,9 @@ pub fn run() {
             if start_minimized {
                 let _ = window.hide();
             }
+            if let Err(error) = inbox_window::setup(app.handle()) {
+                log::warn!("Clipboard inbox window unavailable: {error}");
+            }
 
             let state = app.state::<AppState>();
             if let Err(error) = restore_saved_connection(app.handle().clone(), state.inner()) {
@@ -138,11 +167,31 @@ pub fn run() {
                 entry.write_to_file().ok();
                 state.logs.lock().unwrap().push(entry);
             }
+            if let Err(error) = quick_transfer::restore(app.handle()) {
+                let entry = crate::logger::LogEntry::error(&format!("恢复快传接收失败。{error}"));
+                entry.write_to_file().ok();
+                state.logs.lock().unwrap().push(entry);
+            }
+            #[cfg(windows)]
+            if let Some(path) = explorer_send::selected_file(&args) {
+                quick_transfer::open_explorer_draft(app.handle(), path);
+            }
             nearby::start(app.handle().clone());
 
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == inbox_window::LABEL {
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                    WindowEvent::Focused(false) => { let _ = window.hide(); }
+                    _ => {}
+                }
+                return;
+            }
             if !window.state::<AppState>().minimize_to_tray.load(Ordering::Relaxed) {
                 return;
             }

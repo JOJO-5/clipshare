@@ -1,24 +1,38 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
+import type { SendTarget } from './connection'
 
 export const QUICK_PORT = 9528
 
 type IncomingTransfer = {
   id: number
   peer: string
-  file: { name: string; bytes: number }
+  file: {
+    name: string
+    bytes: number
+    batch?: { files: number; directories: number; root_count: number; roots: string[] }
+  }
   received: number
   phase: 'waiting' | 'receiving' | 'complete' | 'declined' | 'failed'
   detail: string | null
 }
 
-type Snapshot = { receiving: boolean; incoming: IncomingTransfer | null }
+type Snapshot = {
+  receiving: boolean
+  incoming: IncomingTransfer | null
+  explorer: boolean
+  draft: { id: number; path: string } | null
+  recent_target: SendTarget | null
+}
 
 export type QuickProgress = { sent: number; total: number; waiting: boolean }
 
 export function useQuickTransfer() {
-  const [state, setState] = useState<Snapshot>({ receiving: false, incoming: null })
+  const [state, setState] = useState<Snapshot>({
+    receiving: false, incoming: null, explorer: false,
+    draft: null, recent_target: null,
+  })
   const request = useRef(0)
   const refresh = useCallback(async () => {
     const id = ++request.current

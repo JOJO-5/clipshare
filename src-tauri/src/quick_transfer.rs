@@ -17,6 +17,9 @@ use tauri_plugin_shell::ShellExt;
 
 use crate::config::{AppConfig, SendTarget};
 
+mod batch;
+#[cfg(windows)]
+pub(crate) mod windows_picker;
 #[cfg(windows)]
 mod windows_send;
 
@@ -36,6 +39,35 @@ struct Offer {
     bytes: u64,
 }
 
+enum Request {
+    File(Offer),
+    Batch(batch::Manifest),
+}
+
+#[derive(Clone, Serialize)]
+struct TransferSummary {
+    name: String,
+    bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    batch: Option<batch::Summary>,
+}
+
+impl TransferSummary {
+    fn single(offer: &Offer) -> Self {
+        Self { name: offer.name.clone(), bytes: offer.bytes, batch: None }
+    }
+
+    fn batch(manifest: &batch::Manifest) -> io::Result<Self> {
+        let (bytes, batch) = manifest.validate()?;
+        let name = if batch.root_count == 1 {
+            batch.roots[0].clone()
+        } else {
+            format!("{} 个项目", batch.root_count)
+        };
+        Ok(Self { name, bytes, batch: Some(batch) })
+    }
+}
+
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 enum ReceivePhase {
@@ -50,7 +82,7 @@ enum ReceivePhase {
 pub(crate) struct IncomingTransfer {
     id: u64,
     peer: String,
-    file: Offer,
+    file: TransferSummary,
     received: u64,
     phase: ReceivePhase,
     detail: Option<String>,
@@ -59,6 +91,7 @@ pub(crate) struct IncomingTransfer {
 struct Incoming {
     view: IncomingTransfer,
     decision: Option<mpsc::SyncSender<bool>>,
+    saved_path: Option<PathBuf>,
 }
 
 #[derive(Default)]
@@ -83,11 +116,25 @@ pub(crate) struct QuickTransferState {
     listener: Mutex<Option<Listener>>,
     receiver: Arc<ReceiverState>,
     outgoing: Arc<Mutex<Option<Outgoing>>>,
+    draft: Mutex<Option<QuickDraft>>,
+    recent_target: Mutex<Option<SendTarget>>,
+}
+
+#[derive(Clone, Serialize)]
+struct QuickDraft {
+    id: u64,
+    path: String,
 }
 
 impl QuickTransferState {
     pub(crate) fn receiving(&self) -> bool {
         self.listener.lock().unwrap().is_some()
+    }
+
+    pub(crate) fn pending(&self) -> Option<u64> {
+        self.receiver.incoming.lock().unwrap().as_ref()
+            .filter(|request| request.decision.is_some())
+            .map(|request| request.view.id)
     }
 
     fn snapshot(&self) -> QuickSnapshot {
@@ -100,6 +147,12 @@ impl QuickTransferState {
                 .unwrap()
                 .as_ref()
                 .map(|request| request.view.clone()),
+            #[cfg(windows)]
+            explorer: true,
+            #[cfg(not(windows))]
+            explorer: false,
+            draft: self.draft.lock().unwrap().clone(),
+            recent_target: self.recent_target.lock().unwrap().clone(),
         }
     }
 }
@@ -108,6 +161,9 @@ impl QuickTransferState {
 pub(crate) struct QuickSnapshot {
     receiving: bool,
     incoming: Option<IncomingTransfer>,
+    explorer: bool,
+    draft: Option<QuickDraft>,
+    recent_target: Option<SendTarget>,
 }
 
 #[derive(Clone, Serialize)]
@@ -133,19 +189,69 @@ pub(crate) fn get_quick_transfer(state: State<'_, QuickTransferState>) -> QuickS
     state.snapshot()
 }
 
+#[cfg(windows)]
+pub(crate) fn open_explorer_draft(app: &AppHandle, path: String) {
+    let Some(state) = app.try_state::<QuickTransferState>() else { return };
+    {
+        let mut draft = state.draft.lock().unwrap();
+        let id = draft.as_ref().map_or(1, |draft| draft.id + 1);
+        *draft = Some(QuickDraft { id, path });
+    }
+    changed(app);
+    crate::tray::show(app);
+}
+
+pub(crate) fn restore(app: &AppHandle) -> Result<(), String> {
+    let config = AppConfig::load();
+    let state = app.state::<QuickTransferState>();
+    *state.recent_target.lock().unwrap() = config.last_quick_destination.or_else(|| {
+        config.last_quick_target.map(|ip| SendTarget { ip: ip.to_string(), port: PORT })
+    });
+    if config.quick_receiving {
+        change_receiving(&state, app, true, false)?;
+    }
+    changed(app);
+    Ok(())
+}
+
 #[command]
-pub(crate) fn set_quick_receiving(
+pub(crate) async fn set_quick_receiving(
     enabled: bool,
     app: AppHandle,
-    state: State<'_, QuickTransferState>,
 ) -> Result<QuickSnapshot, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<QuickTransferState>();
+        change_receiving(&state, &app, enabled, true)?;
+        changed(&app);
+        Ok(state.snapshot())
+    }).await.map_err(|error| error.to_string())?
+}
+
+fn change_receiving(
+    state: &QuickTransferState,
+    app: &AppHandle,
+    enabled: bool,
+    persist: bool,
+) -> Result<(), String> {
     let mut listener = state.listener.lock().unwrap();
-    if enabled && listener.is_none() {
+    let socket = if enabled && listener.is_none() {
         let socket = TcpListener::bind(("0.0.0.0", PORT))
             .map_err(|cause| format!("快传端口 {PORT} 无法监听。{cause}"))?;
         socket
             .set_nonblocking(true)
             .map_err(|cause| cause.to_string())?;
+        Some(socket)
+    } else {
+        None
+    };
+    // A failed bind or settings write must not publish a new receiving state.
+    if persist {
+        AppConfig::update(|config| {
+            config.quick_receiving = enabled;
+            Ok(())
+        })?;
+    }
+    if let Some(socket) = socket {
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = Arc::clone(&stop);
         let receiver = Arc::clone(&state.receiver);
@@ -168,9 +274,7 @@ pub(crate) fn set_quick_receiving(
             }
         }
     }
-    drop(listener);
-    changed(&app);
-    Ok(state.snapshot())
+    Ok(())
 }
 
 #[command]
@@ -204,6 +308,20 @@ pub(crate) fn open_quick_folder(app: AppHandle) -> Result<(), String> {
 }
 
 #[command]
+pub(crate) fn reveal_quick_file(id: u64, app: AppHandle, state: State<'_, QuickTransferState>) -> Result<(), String> {
+    let path = state.receiver.incoming.lock().unwrap().as_ref()
+        .filter(|request| request.view.id == id)
+        .and_then(|request| request.saved_path.clone())
+        .ok_or("找不到本次快传保存的文件。")?;
+    if path.is_dir() {
+        #[allow(deprecated)]
+        return app.shell().open(path.to_string_lossy().as_ref(), None)
+            .map_err(|error| error.to_string());
+    }
+    crate::commands::received::reveal_saved_path(&app, path)
+}
+
+#[command]
 pub(crate) fn cancel_quick_send(state: State<'_, QuickTransferState>) {
     if let Some(sender) = state.outgoing.lock().unwrap().as_ref() {
         sender.cancelled.store(true, Ordering::Release);
@@ -214,8 +332,8 @@ pub(crate) fn cancel_quick_send(state: State<'_, QuickTransferState>) {
 }
 
 #[command]
-pub(crate) async fn send_quick_file(
-    path: String,
+pub(crate) async fn send_quick_files(
+    paths: Vec<PathBuf>,
     target: SendTarget,
     progress: Channel<QuickProgress>,
     app: AppHandle,
@@ -235,12 +353,7 @@ pub(crate) async fn send_quick_file(
         });
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let path = path.trim();
-        let path = path
-            .strip_prefix('"')
-            .and_then(|name| name.strip_suffix('"'))
-            .unwrap_or(path);
-        let result = send_file(Path::new(path), &target, &outgoing, &cancelled, |point| {
+        let result = send_paths(&paths, &target, &outgoing, &cancelled, |point| {
             let _ = progress.send(point);
         });
         outgoing.lock().unwrap().take();
@@ -248,9 +361,7 @@ pub(crate) async fn send_quick_file(
             Err("已取消发送。".into())
         } else {
             if result.is_ok() {
-                if let Ok(ip) = target.ip.parse() {
-                    remember_quick_peer(ip, |config| &mut config.last_quick_target);
-                }
+                remember_quick_destination(&app, &target);
             }
             let mut log = match &result {
                 Ok(offer) => crate::logger::LogEntry::send("file", &format!("快传 · {}", offer.name), offer.bytes),
@@ -277,6 +388,26 @@ fn remember_quick_peer(
         }) {
             log::debug!("Could not remember the quick transfer peer: {error}");
         }
+    }
+}
+
+fn remember_quick_destination(app: &AppHandle, target: &SendTarget) {
+    let state = app.state::<QuickTransferState>();
+    if state.recent_target.lock().unwrap().as_ref() != Some(target) {
+        if let Err(error) = AppConfig::update(|config| {
+            config.last_quick_destination = Some(target.clone());
+            if let Ok(ip) = target.ip.parse::<Ipv4Addr>() {
+                if ip.is_private() {
+                    config.last_quick_target = Some(ip);
+                }
+            }
+            Ok(())
+        }) {
+            log::debug!("Could not remember the quick transfer destination: {error}");
+            return;
+        }
+        *state.recent_target.lock().unwrap() = Some(target.clone());
+        changed(app);
     }
 }
 
@@ -324,7 +455,7 @@ fn receive_file(
     app: &AppHandle,
 ) -> Option<crate::logger::LogEntry> {
     configure(stream).ok()?;
-    let file = read_offer(stream).ok()?;
+    let (request, file) = read_request(stream).ok()?;
     let id = receiver.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (decide, decision) = mpsc::sync_channel(1);
     {
@@ -342,12 +473,16 @@ fn receive_file(
                 detail: None,
             },
             decision: Some(decide),
+            saved_path: None,
         });
     }
     changed(app);
+    crate::tray::refresh_quick_alert(app);
+    #[cfg(windows)]
+    crate::tray::notify_quick_request(app, id);
 
     let outcome = match wait_for_decision(stream, &decision) {
-        Ok(true) => receive_approved(stream, &file, receiver, app).map(Some),
+        Ok(true) => receive_approved(stream, &request, file.bytes, receiver, app).map(Some),
         Ok(false) => {
             let _ = stream.write_all(&[0]);
             Ok(None)
@@ -362,7 +497,8 @@ fn receive_file(
         match &outcome {
             Ok(Some(saved)) => {
                 request.view.phase = ReceivePhase::Complete;
-                if let Some(name) = saved.file_name().and_then(|item| item.to_str()) {
+                request.saved_path = Some(saved.clone());
+                if let Some(name) = saved.file_name().and_then(|item| item.to_str()).filter(|_| file.batch.is_none()) {
                     request.view.file.name = name.to_owned();
                 }
             }
@@ -374,9 +510,13 @@ fn receive_file(
         }
     }
     changed(app);
+    crate::tray::refresh_quick_alert(app);
     let saved = outcome.ok().flatten()?;
     let mut entry = crate::logger::LogEntry::recv(
-        "file", &format!("快传 · {}", saved.file_name().unwrap_or_default().to_string_lossy()), file.bytes,
+        "file", &format!("快传 · {}", file.batch.as_ref().map_or_else(
+            || saved.file_name().unwrap_or_default().to_string_lossy().into_owned(),
+            |_| file.name.clone(),
+        )), file.bytes,
     );
     entry.source = stream.peer_addr().ok().map(|address| address.ip());
     entry.set_received_file(saved);
@@ -412,7 +552,8 @@ fn wait_for_decision(stream: &TcpStream, decision: &mpsc::Receiver<bool>) -> Res
 
 fn receive_approved(
     stream: &mut TcpStream,
-    file: &Offer,
+    request: &Request,
+    total: u64,
     receiver: &ReceiverState,
     app: &AppHandle,
 ) -> Result<PathBuf, String> {
@@ -420,13 +561,20 @@ fn receive_approved(
         request.view.phase = ReceivePhase::Receiving;
     }
     changed(app);
-    receive_payload(stream, file, &download_folder(), |received| {
+    crate::tray::refresh_quick_alert(app);
+    let progress = |received| {
         if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
             request.view.received = received;
         }
         changed(app);
         Ok(())
-    })
+    };
+    let directory = download_folder();
+    match request {
+        Request::File(offer) => receive_payload(stream, offer, &directory, progress),
+        Request::Batch(manifest) => manifest.receive(stream, &directory, total, progress)
+            .map_err(|error| format!("批次未保存。{error}")),
+    }
 }
 
 fn record(app: &AppHandle, entry: crate::logger::LogEntry, event: &str) {
@@ -458,27 +606,41 @@ fn receive_payload(
         .map_err(|cause| format!("无法保存接收文件。{cause}"))
 }
 
-fn send_file(
-    path: &Path,
+fn send_paths(
+    paths: &[PathBuf],
     target: &SendTarget,
     outgoing: &Mutex<Option<Outgoing>>,
     cancelled: &AtomicBool,
     progress: impl Fn(QuickProgress),
-) -> Result<Offer, String> {
-    let mut file = File::open(path).map_err(|cause| format!("无法打开文件。{cause}"))?;
-    let metadata = file.metadata().map_err(|cause| cause.to_string())?;
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .filter(|name| valid_filename(name))
-        .ok_or("请选择文件名有效的文件。")?;
-    if !metadata.is_file() {
-        return Err("快传需要选择一个普通文件。".into());
-    }
-    let offer = Offer {
-        name: name.into(),
-        bytes: metadata.len(),
+) -> Result<TransferSummary, String> {
+    let selection = match paths {
+        [] => return Err("请选择要发送的文件或文件夹。".into()),
+        [path] if fs::metadata(path).is_ok_and(|metadata| metadata.is_file()) => {
+            let file = File::open(path).map_err(|cause| format!("无法打开文件。{cause}"))?;
+            let offer = Offer {
+                name: path.file_name().and_then(|name| name.to_str())
+                    .filter(|name| valid_filename(name)).ok_or("请选择文件名有效的文件。")?.into(),
+                bytes: file.metadata().map_err(|cause| cause.to_string())?.len(),
+            };
+            SendSelection::File(offer, file)
+        }
+        _ => SendSelection::Batch(batch::Source::collect(paths, cancelled)
+            .map_err(|cause| format!("无法准备快传批次。{cause}"))?),
     };
+    let (magic, body, summary) = match &selection {
+        SendSelection::File(offer, _) => (MAGIC, serde_json::to_vec(offer), TransferSummary::single(offer)),
+        SendSelection::Batch(source) => (
+            batch::MAGIC, serde_json::to_vec(&source.manifest),
+            TransferSummary::batch(&source.manifest).map_err(|cause| cause.to_string())?,
+        ),
+    };
+    let body = body.map_err(|cause| cause.to_string())?;
+    if summary.batch.is_some() && body.len() > batch::MAX_MANIFEST {
+        return Err("批次清单过大，请拆成几批发送。".into());
+    }
+    if cancelled.load(Ordering::Acquire) {
+        return Err("已取消发送。".into());
+    }
     let mut stream = connect(target)?;
     configure(&stream).map_err(|cause| cause.to_string())?;
     {
@@ -491,11 +653,24 @@ fn send_file(
         }
     }
 
-    write_offer(&mut stream, &offer).map_err(|cause| format!("无法发出快传请求。{cause}"))?;
+    let approval_help = if summary.batch.is_some() {
+        "没有收到整批接收确认。请确认对方的 ClipShare 支持多文件和文件夹快传，并已开启快传接收。"
+    } else {
+        "没有收到接收确认。请确认对方开启了快传接收并同意。"
+    };
+    write_request(&mut stream, magic, &body).map_err(|cause| {
+        if summary.batch.is_some() && matches!(cause.kind(),
+            io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
+        ) {
+            approval_help.to_owned()
+        } else {
+            format!("无法发出快传请求。{cause}")
+        }
+    })?;
     let report = |sent, waiting| {
         progress(QuickProgress {
             sent,
-            total: offer.bytes,
+            total: summary.bytes,
             waiting,
         })
     };
@@ -506,17 +681,20 @@ fn send_file(
     let mut reply = [0];
     stream
         .read_exact(&mut reply)
-        .map_err(|_| "没有收到接收确认。请确认对方开启了快传接收并同意。")?;
+        .map_err(|_| approval_help)?;
     if reply[0] != ACCEPTED {
         return Err("对方未接受快传请求。".into());
     }
 
     report(0, false);
-    send_payload(&mut file, &mut stream, offer.bytes, cancelled, |sent| {
+    let payload_progress = |sent| {
         report(sent, false);
         Ok(())
-    })
-    .map_err(|cause| format!("发送中断。{cause}"))?;
+    };
+    match selection {
+        SendSelection::File(_, mut file) => send_payload(&mut file, &mut stream, summary.bytes, cancelled, payload_progress),
+        SendSelection::Batch(source) => source.send(&mut stream, summary.bytes, cancelled, payload_progress),
+    }.map_err(|cause| format!("发送中断。{cause}"))?;
     stream
         .set_read_timeout(Some(IO_TIMEOUT))
         .map_err(|cause| cause.to_string())?;
@@ -526,7 +704,12 @@ fn send_file(
     if reply[0] != COMPLETE {
         return Err("对方未确认文件保存成功。".into());
     }
-    Ok(offer)
+    Ok(summary)
+}
+
+enum SendSelection {
+    File(Offer, File),
+    Batch(batch::Source),
 }
 
 fn send_payload(
@@ -564,20 +747,24 @@ fn configure(stream: &TcpStream) -> io::Result<()> {
     stream.set_write_timeout(Some(IO_TIMEOUT))
 }
 
-fn write_offer(writer: &mut impl Write, offer: &Offer) -> io::Result<()> {
-    let body = serde_json::to_vec(offer).map_err(io::Error::other)?;
-    writer.write_all(MAGIC)?;
+fn write_request(writer: &mut impl Write, magic: &[u8; 4], body: &[u8]) -> io::Result<()> {
+    writer.write_all(magic)?;
     writer.write_all(&(body.len() as u32).to_be_bytes())?;
-    writer.write_all(&body)
+    writer.write_all(body)
 }
 
-fn read_offer(reader: &mut impl Read) -> io::Result<Offer> {
+fn read_request(reader: &mut impl Read) -> io::Result<(Request, TransferSummary)> {
     let mut magic = [0; 4];
     let mut size = [0; 4];
     reader.read_exact(&mut magic)?;
+    let limit = match &magic {
+        MAGIC => MAX_OFFER,
+        batch::MAGIC => batch::MAX_MANIFEST,
+        _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid quick transfer version")),
+    };
     reader.read_exact(&mut size)?;
     let size = u32::from_be_bytes(size) as usize;
-    if &magic != MAGIC || size == 0 || size > MAX_OFFER {
+    if size == 0 || size > limit {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "invalid quick transfer offer",
@@ -585,6 +772,11 @@ fn read_offer(reader: &mut impl Read) -> io::Result<Offer> {
     }
     let mut body = vec![0; size];
     reader.read_exact(&mut body)?;
+    if &magic == batch::MAGIC {
+        let manifest = serde_json::from_slice(&body).map_err(io::Error::other)?;
+        let summary = TransferSummary::batch(&manifest)?;
+        return Ok((Request::Batch(manifest), summary));
+    }
     let offer: Offer = serde_json::from_slice(&body).map_err(io::Error::other)?;
     if !valid_filename(&offer.name) {
         return Err(io::Error::new(
@@ -592,7 +784,8 @@ fn read_offer(reader: &mut impl Read) -> io::Result<Offer> {
             "invalid filename",
         ));
     }
-    Ok(offer)
+    let summary = TransferSummary::single(&offer);
+    Ok((Request::File(offer), summary))
 }
 
 fn valid_filename(name: &str) -> bool {
@@ -723,7 +916,10 @@ mod tests {
         let receiver = thread::spawn(move || {
             let (mut stream, _) = listener.accept().unwrap();
             configure(&stream).unwrap();
-            let offer = read_offer(&mut stream).unwrap();
+            let (Request::File(offer), summary) = read_request(&mut stream).unwrap() else {
+                panic!("regular files must keep the legacy quick transfer protocol");
+            };
+            assert!(summary.batch.is_none());
             assert_eq!(offer.bytes, size);
             let saved = receive_payload(&mut stream, &offer, &save_to, |_| Ok(())).unwrap();
             stream.write_all(&[COMPLETE]).unwrap();
@@ -739,7 +935,7 @@ mod tests {
             port: address.port(),
         };
         let transferred = RefCell::new(Vec::new());
-        send_file(&path, &target, &outgoing, &cancelled, |point| {
+        send_paths(&[path], &target, &outgoing, &cancelled, |point| {
             if !point.waiting {
                 transferred.borrow_mut().push(point.sent);
             }
@@ -761,17 +957,119 @@ mod tests {
     }
 
     #[test]
+    fn batch_sends_multiple_files_and_nested_and_empty_directories_with_one_acceptance() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let report = source.path().join("报告");
+        fs::create_dir_all(report.join("空文件夹")).unwrap();
+        fs::create_dir_all(report.join("附件")).unwrap();
+        fs::write(report.join("附件").join("明细.txt"), b"details").unwrap();
+        fs::write(report.join("空白.txt"), b"").unwrap();
+        let first = source.path().join("同名.txt");
+        let second = report.join("同名.txt");
+        fs::write(&first, b"first").unwrap();
+        fs::write(&second, b"second").unwrap();
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let receive_directory = destination.path().to_owned();
+        let receiver = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            let (Request::Batch(manifest), summary) = read_request(&mut stream).unwrap() else {
+                panic!("multiple roots must use a batch");
+            };
+            let list = summary.batch.unwrap();
+            assert_eq!((list.files, list.directories, list.root_count), (5, 3, 3));
+            let path = manifest.receive(&mut stream, &receive_directory, summary.bytes, |_| Ok(())).unwrap();
+            stream.write_all(&[COMPLETE]).unwrap();
+            path
+        });
+        let target = SendTarget { ip: address.ip().to_string(), port: address.port() };
+        let progress = RefCell::new(Vec::new());
+        let delivered = send_paths(&[first, second, report], &target, &Mutex::new(None), &AtomicBool::new(false), |point| {
+            if !point.waiting {
+                progress.borrow_mut().push(point.sent);
+            }
+        }).unwrap();
+        assert_eq!(delivered.bytes, 24);
+        assert_eq!(progress.into_inner().last(), Some(&delivered.bytes));
+        let saved = receiver.join().unwrap();
+        assert_eq!(fs::read(saved.join("同名.txt")).unwrap(), b"first");
+        assert_eq!(fs::read(saved.join("同名 (1).txt")).unwrap(), b"second");
+        assert!(saved.join("报告").join("空文件夹").is_dir());
+        assert_eq!(fs::read(saved.join("报告").join("附件").join("明细.txt")).unwrap(), b"details");
+        assert_eq!(fs::read(saved.join("报告").join("空白.txt")).unwrap(), b"");
+        assert_eq!(fs::read_dir(destination.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn folder_sent_to_a_legacy_receiver_reports_the_required_support() {
+        let source = tempfile::tempdir().unwrap();
+        let folder = source.path().join("empty");
+        fs::create_dir(&folder).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let address = listener.local_addr().unwrap();
+        let receiver = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut header = [0; 8];
+            stream.read_exact(&mut header).unwrap();
+            assert_ne!(&header[..4], MAGIC);
+            // The previous version disconnects when the legacy magic does not match.
+        });
+        let target = SendTarget { ip: address.ip().to_string(), port: address.port() };
+        let result = send_paths(&[folder], &target, &Mutex::new(None), &AtomicBool::new(false), |_| {});
+        assert!(result.err().unwrap().contains("支持多文件和文件夹快传"));
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn invalid_or_interrupted_batch_leaves_no_saved_files() {
+        for entries in [
+            r#"[{"path":"../outside.txt","kind":"file","bytes":4}]"#,
+            r#"[{"path":"Folder","kind":"directory"},{"path":"folder","kind":"file","bytes":1}]"#,
+            r#"[{"path":"file.txt","kind":"file","bytes":0},{"path":"file.txt/child","kind":"file","bytes":0}]"#,
+        ] {
+            let mut offer = Vec::new();
+            write_request(&mut offer, batch::MAGIC, format!(r#"{{"entries":{entries}}}"#).as_bytes()).unwrap();
+            assert!(read_request(&mut offer.as_slice()).is_err());
+        }
+
+        let body = br#"{"entries":[{"path":"first.txt","kind":"file","bytes":4},{"path":"second.txt","kind":"file","bytes":4}]}"#;
+        let manifest: batch::Manifest = serde_json::from_slice(body).unwrap();
+        let (total, _) = manifest.validate().unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let mut sender = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (mut receiver, _) = listener.accept().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let sending = thread::spawn(move || {
+            let mut approved = [0];
+            sender.read_exact(&mut approved).unwrap();
+            assert_eq!(approved, [ACCEPTED]);
+            sender.write_all(b"one!tw").unwrap();
+            sender.shutdown(Shutdown::Write).unwrap();
+        });
+        assert_eq!(
+            manifest.receive(&mut receiver, directory.path(), total, |_| Ok(())).unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof,
+        );
+        sending.join().unwrap();
+        assert_eq!(fs::read_dir(directory.path()).unwrap().count(), 0);
+    }
+
+    #[test]
     fn rejects_paths_and_never_overwrites_a_received_file() {
         let mut invalid = Vec::new();
-        write_offer(
+        write_request(
             &mut invalid,
-            &Offer {
+            MAGIC,
+            &serde_json::to_vec(&Offer {
                 name: "../unsafe.txt".into(),
                 bytes: 5,
-            },
+            }).unwrap(),
         )
         .unwrap();
-        assert!(read_offer(&mut invalid.as_slice()).is_err());
+        assert!(read_request(&mut invalid.as_slice()).is_err());
         assert!(!valid_filename("NUL.txt"));
         let directory = tempfile::tempdir().unwrap();
         fs::write(directory.path().join("example.txt"), "original").unwrap();

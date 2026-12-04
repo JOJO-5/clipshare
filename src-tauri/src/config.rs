@@ -45,6 +45,14 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_quick_source: Option<std::net::Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_quick_destination: Option<SendTarget>,
+    #[serde(default)]
+    pub(crate) quick_receiving: bool,
+    #[serde(default = "default_true")]
+    pub(crate) inbox_auto_copy: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) inbox_pins: Vec<InboxPin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) discovery_id: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) paired_receivers: Vec<PairedReceiver>,
@@ -54,6 +62,14 @@ pub struct AppConfig {
     pub(crate) resume_connection: bool,
     #[serde(default)]
     pub(crate) resume_push: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct InboxPin {
+    pub(crate) id: u64,
+    pub(crate) text: String,
+    pub(crate) time: String,
+    pub(crate) source: Option<IpAddr>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -172,6 +188,10 @@ impl Default for AppConfig {
             remote_discovery: None,
             last_quick_target: None,
             last_quick_source: None,
+            last_quick_destination: None,
+            quick_receiving: false,
+            inbox_auto_copy: true,
+            inbox_pins: Vec::new(),
             discovery_id: None,
             paired_receivers: Vec::new(),
             pairing_keys: Vec::new(),
@@ -186,6 +206,7 @@ impl AppConfig {
         self.discovery_id = None;
         self.paired_receivers.clear();
         self.pairing_keys.clear();
+        self.inbox_pins.clear();
         self
     }
 
@@ -341,6 +362,21 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_receiving_and_recent_target_persist_and_legacy_configs_default_to_disabled() {
+        let mut config: AppConfig = serde_json::from_value(serde_json::json!({
+            "role": "receiver", "port": 9527, "target_ip": "", "target_port": 9527
+        })).unwrap();
+        assert!(!config.quick_receiving);
+        assert_eq!(config.last_quick_destination, None);
+
+        config.quick_receiving = true;
+        config.last_quick_destination = Some(SendTarget { ip: "192.168.60.42".into(), port: 19753 });
+        let restored: AppConfig = serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
+        assert!(restored.quick_receiving);
+        assert_eq!(restored.last_quick_destination, config.last_quick_destination);
+    }
 
     #[test]
     fn a_paired_address_change_keeps_groups_and_selection_without_exposing_keys() {

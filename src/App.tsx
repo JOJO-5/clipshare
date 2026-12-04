@@ -110,6 +110,21 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
   const currentConfig = useRef<Config | null>(null)
   const connectionRequest = useRef(0)
 
+  const quickDraftId = quickTransfer.state.draft?.id
+  useEffect(() => {
+    if (quickDraftId !== undefined) setActiveTab('quick-transfer')
+  }, [quickDraftId])
+
+  useEffect(() => {
+    let disposed = false
+    let stop: (() => void) | undefined
+    void listen('quick-transfer-focus', () => setActiveTab('quick-transfer')).then(unlisten => {
+      if (disposed) unlisten()
+      else stop = unlisten
+    }).catch(() => undefined)
+    return () => { disposed = true; stop?.() }
+  }, [])
+
   const updateConfig = useCallback((value: Config) => {
     currentConfig.current = value
     setConfig(value)

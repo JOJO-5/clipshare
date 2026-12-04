@@ -6,17 +6,48 @@ use serde::Serialize;
 
 use super::*;
 
+pub(crate) mod inbox;
+use crate::config::InboxPin;
+
 const HISTORY_ITEMS: usize = 20;
 const HISTORY_BYTES: usize = 32 * 1024 * 1024;
 
-#[derive(Default)]
+struct ReceivedClip {
+    id: u64,
+    content: ClipboardContent,
+    time: String,
+    source: Option<IpAddr>,
+}
+
 pub(super) struct ReceiveHistory {
-    items: VecDeque<(u64, ClipboardContent)>,
+    items: VecDeque<ReceivedClip>,
     bytes: usize,
     latest_id: u64,
+    auto_copy: bool,
+    pins: Vec<InboxPin>,
+}
+
+impl Default for ReceiveHistory {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            bytes: 0,
+            latest_id: 0,
+            auto_copy: true,
+            pins: Vec::new(),
+        }
+    }
 }
 
 impl ReceiveHistory {
+    pub(super) fn from_config(config: &AppConfig) -> Self {
+        Self {
+            auto_copy: config.inbox_auto_copy,
+            pins: config.inbox_pins.clone(),
+            ..Self::default()
+        }
+    }
+
     fn content_bytes(content: &ClipboardContent) -> usize {
         match content {
             ClipboardContent::Text(text) => text.len(),
@@ -25,39 +56,43 @@ impl ReceiveHistory {
         }
     }
 
-    fn insert(&mut self, content: ClipboardContent) -> Option<u64> {
+    fn insert(&mut self, content: ClipboardContent, time: String, source: Option<IpAddr>) -> Option<u64> {
         let bytes = Self::content_bytes(&content);
         if bytes > HISTORY_BYTES {
             return None;
         }
         while self.items.len() >= HISTORY_ITEMS || self.bytes + bytes > HISTORY_BYTES {
-            let (_, oldest) = self.items.pop_front().expect("history exceeds its limit");
-            self.bytes -= Self::content_bytes(&oldest);
+            let oldest = self.items.pop_front().expect("history exceeds its limit");
+            self.bytes -= Self::content_bytes(&oldest.content);
         }
         self.latest_id += 1;
         self.bytes += bytes;
-        self.items.push_back((self.latest_id, content));
+        self.items.push_back(ReceivedClip { id: self.latest_id, content, time, source });
         Some(self.latest_id)
     }
 
     pub(super) fn copy(&self, id: u64, suppression: &ClipboardSuppression) -> Result<(), String> {
-        let content = self
+        let clip = self
             .items
             .iter()
-            .find_map(|(key, content)| (*key == id).then_some(content))
+            .find(|clip| clip.id == id)
             .ok_or("这条内容已超出近期可复制范围。")?;
-        if let ClipboardContent::Files(paths) = content {
-            if !paths.iter().all(|path| Path::new(path).is_file()) {
-                return Err("接收的文件已被移动或清理。".into());
-            }
-        }
-        apply_content(suppression, content)
+        copy_content(&clip.content, suppression)
     }
 
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.bytes = 0;
     }
+}
+
+fn copy_content(content: &ClipboardContent, suppression: &ClipboardSuppression) -> Result<(), String> {
+    if let ClipboardContent::Files(paths) = content {
+        if !paths.iter().all(|path| Path::new(path).is_file()) {
+            return Err("接收的文件已被移动或清理。".into());
+        }
+    }
+    apply_content(suppression, content)
 }
 
 #[derive(Clone, Serialize)]
@@ -128,7 +163,11 @@ impl IncomingClipboard {
             }
             _ => return Err(format!("Unsupported message type: {kind}")),
         };
-        apply_content(&self.suppression, &content)?;
+        if history.auto_copy {
+            apply_content(&self.suppression, &content)?;
+        } else if ReceiveHistory::content_bytes(&content) > HISTORY_BYTES {
+            return Err("内容超出剪贴板收件箱容量，请通过快传发送文件。".into());
+        }
 
         let description = match &content {
             ClipboardContent::Text(text) if source.is_none() => text.clone(),
@@ -164,10 +203,8 @@ impl IncomingClipboard {
             }
         }
         entry.write_to_file().ok();
-        if source.is_some() {
-            entry.copy_id = content.and_then(|content| history.insert(content));
-            entry.oldest_copy_id = history.items.front().map(|(id, _)| *id);
-        }
+        entry.copy_id = content.and_then(|content| history.insert(content, entry.time.clone(), source));
+        entry.oldest_copy_id = history.items.front().map(|clip| clip.id);
         self.logs.lock().unwrap().push(entry.clone());
         let _ = self.app.emit("clipboard-received", &entry);
     }
@@ -180,8 +217,14 @@ pub(crate) fn reveal_received_file(
     state: State<AppState>,
 ) -> Result<(), String> {
     let path = state.logs.lock().unwrap().received_file(id)
-        .filter(|path| path.is_file())
         .ok_or("文件已被移动、清理或超出近期记录范围。")?;
+    reveal_saved_path(&app, path)
+}
+
+pub(crate) fn reveal_saved_path(app: &tauri::AppHandle, path: PathBuf) -> Result<(), String> {
+    if !path.is_file() && !path.is_dir() {
+        return Err("文件已被移动、清理或超出近期记录范围。".into());
+    }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -200,7 +243,11 @@ pub(crate) fn reveal_received_file(
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         use tauri_plugin_shell::ShellExt;
-        let directory = path.parent().ok_or("找不到文件所在目录。")?;
+        let directory = if path.is_dir() {
+            path.as_path()
+        } else {
+            path.parent().ok_or("找不到文件所在目录。")?
+        };
         #[allow(deprecated)]
         app.shell().open(directory.to_string_lossy().as_ref(), None)
             .map_err(|error| error.to_string())?;
@@ -272,21 +319,25 @@ fn save_file(directory: &Path, name: &str, bytes: &[u8]) -> Result<PathBuf, Stri
 mod tests {
     use super::*;
 
+    fn insert(history: &mut ReceiveHistory, content: ClipboardContent) -> Option<u64> {
+        history.insert(content, String::new(), None)
+    }
+
     #[test]
     fn recent_items_make_room_and_keep_ids_after_clear() {
         let mut history = ReceiveHistory::default();
         for index in 0..=HISTORY_ITEMS {
             assert_eq!(
-                history.insert(ClipboardContent::Text(index.to_string())),
+                insert(&mut history, ClipboardContent::Text(index.to_string())),
                 Some(index as u64 + 1)
             );
         }
         assert_eq!(history.items.len(), HISTORY_ITEMS);
-        assert_eq!(history.items.front().unwrap().0, 2);
+        assert_eq!(history.items.front().unwrap().id, 2);
         history.clear();
         assert_eq!(history.bytes, 0);
         assert_eq!(
-            history.insert(ClipboardContent::Text("new".into())),
+            insert(&mut history, ClipboardContent::Text("new".into())),
             Some(HISTORY_ITEMS as u64 + 2)
         );
     }
@@ -300,12 +351,12 @@ mod tests {
             bytes: vec![0; HISTORY_BYTES],
         };
         assert_eq!(
-            history.insert(ClipboardContent::Text("small".into())),
+            insert(&mut history, ClipboardContent::Text("small".into())),
             Some(1)
         );
-        assert_eq!(history.insert(image()), Some(2));
+        assert_eq!(insert(&mut history, image()), Some(2));
         assert_eq!(history.items.len(), 1);
-        assert_eq!(history.items.front().unwrap().0, 2);
+        assert_eq!(history.items.front().unwrap().id, 2);
     }
 
     #[test]

@@ -587,6 +587,33 @@ body {
 .quick-drop { min-height: 70px; display: flex; align-items: center; justify-content: center; gap: 8px; padding: 10px; border: 1px dashed var(--selection-line); border-radius: 8px; background: var(--tint); color: var(--accent); }
 .quick-drop[data-dragging="true"] { background: var(--accent-soft); border-style: solid; }
 .quick-filename { min-width: 0; overflow-wrap: anywhere; }
+.quick-pickers { display: flex; flex-wrap: wrap; gap: 6px; }
+.quick-selection {
+  display: grid;
+  gap: 3px;
+  max-height: 148px;
+  overflow: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.quick-selection li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 4px 2px 8px;
+  border-radius: 6px;
+  background: var(--tint);
+}
+.quick-selection li > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.quick-request-items {
+  margin: 8px 0 4px;
+  padding-left: 20px;
+  color: var(--ink);
+  overflow-wrap: anywhere;
+}
+.quick-request-items:empty { display: none; }
 .nearby-device-details { margin-top: 6px; color: var(--muted); font-size: 12px; }
 .nearby-device-details summary { width: fit-content; padding: 3px 6px 3px 2px; cursor: pointer; }
 .nearby-device-details summary:hover { color: var(--ink); }
