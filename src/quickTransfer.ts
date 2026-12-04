@@ -14,8 +14,12 @@ type IncomingTransfer = {
     batch?: { files: number; directories: number; root_count: number; roots: string[] }
   }
   received: number
-  phase: 'waiting' | 'receiving' | 'complete' | 'declined' | 'failed'
+  phase: 'waiting' | 'receiving' | 'complete' | 'declined' | 'failed' | 'interrupted'
   detail: string | null
+  file_progress?: QuickFile
+  completed_files: number
+  failed_files: number
+  can_reveal: boolean
 }
 
 type Snapshot = {
@@ -26,7 +30,30 @@ type Snapshot = {
   recent_target: SendTarget | null
 }
 
-export type QuickProgress = { sent: number; total: number; waiting: boolean }
+export type QuickFile = {
+  index: number
+  name: string
+  total: number
+  done: number
+  phase: 'pending' | 'verifying' | 'transferring' | 'complete' | 'failed'
+  detail: string | null
+}
+
+export type QuickProgress = {
+  sent: number
+  total: number
+  waiting: boolean
+  reconnecting: boolean
+  file?: QuickFile
+  files?: QuickFile[]
+}
+
+export type QuickSendResult = {
+  complete: boolean
+  retry_id: number[] | null
+  detail: string | null
+  files?: QuickFile[]
+}
 
 export function useQuickTransfer() {
   const [state, setState] = useState<Snapshot>({

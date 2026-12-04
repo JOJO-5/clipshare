@@ -50,6 +50,8 @@ pub struct AppConfig {
     pub(crate) quick_receiving: bool,
     #[serde(default = "default_true")]
     pub(crate) inbox_auto_copy: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) inbox_shortcut: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) inbox_pins: Vec<InboxPin>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -191,6 +193,7 @@ impl Default for AppConfig {
             last_quick_destination: None,
             quick_receiving: false,
             inbox_auto_copy: true,
+            inbox_shortcut: None,
             inbox_pins: Vec::new(),
             discovery_id: None,
             paired_receivers: Vec::new(),
@@ -362,6 +365,16 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_inbox_shortcut_override_survives_a_config_round_trip() {
+        let mut config: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(config.inbox_shortcut, None);
+        config.inbox_shortcut = Some("Ctrl+Shift+F8".into());
+        let saved = serde_json::to_value(config).unwrap();
+        let restored: AppConfig = serde_json::from_value(saved).unwrap();
+        assert_eq!(restored.inbox_shortcut.as_deref(), Some("Ctrl+Shift+F8"));
+    }
 
     #[test]
     fn quick_receiving_and_recent_target_persist_and_legacy_configs_default_to_disabled() {

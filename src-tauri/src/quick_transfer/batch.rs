@@ -18,21 +18,21 @@ const MAX_ENTRIES: usize = 16_384;
 const MAX_DEPTH: usize = 64;
 const MAX_PATH: usize = 4096;
 
-#[derive(Deserialize, Serialize)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub(super) struct Manifest {
-    entries: Vec<Entry>,
+    pub(super) entries: Vec<Entry>,
 }
 
-#[derive(Deserialize, Serialize)]
-struct Entry {
-    path: String,
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+pub(super) struct Entry {
+    pub(super) path: String,
     #[serde(flatten)]
-    kind: Kind,
+    pub(super) kind: Kind,
 }
 
-#[derive(Clone, Copy, Deserialize, Serialize)]
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-enum Kind {
+pub(super) enum Kind {
     Directory,
     File { bytes: u64 },
 }
@@ -139,6 +139,19 @@ pub(super) struct Source {
 }
 
 impl Source {
+    pub(super) fn open(&self, index: usize, bytes: u64) -> io::Result<File> {
+        let source = &self.sources[index];
+        let metadata = regular_metadata(source)?;
+        if !metadata.is_file() || metadata.len() != bytes {
+            return Err(invalid(format!("文件在准备后发生变化：{}", self.manifest.entries[index].path)));
+        }
+        let file = File::open(source)?;
+        if file.metadata()?.len() != bytes {
+            return Err(invalid(format!("文件在准备后发生变化：{}", self.manifest.entries[index].path)));
+        }
+        Ok(file)
+    }
+
     pub(super) fn collect(paths: &[PathBuf], cancelled: &AtomicBool) -> io::Result<Self> {
         let mut items = Self {
             manifest: Manifest {
@@ -216,16 +229,9 @@ impl Source {
         report: impl FnMut(u64) -> io::Result<()>,
     ) -> io::Result<()> {
         let mut progress = BatchProgress::new(report, total);
-        for (entry, source) in self.manifest.entries.iter().zip(&self.sources) {
+        for (index, entry) in self.manifest.entries.iter().enumerate() {
             if let Kind::File { bytes } = entry.kind {
-                let metadata = regular_metadata(source)?;
-                if !metadata.is_file() || metadata.len() != bytes {
-                    return Err(invalid(format!("文件在准备后发生变化：{}", entry.path)));
-                }
-                let mut file = File::open(source)?;
-                if file.metadata()?.len() != bytes {
-                    return Err(invalid(format!("文件在准备后发生变化：{}", entry.path)));
-                }
+                let mut file = self.open(index, bytes)?;
                 send_payload(&mut file, stream, bytes, cancelled, |sent| {
                     progress.report(sent)
                 })?;

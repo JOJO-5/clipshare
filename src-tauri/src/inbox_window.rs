@@ -1,17 +1,28 @@
 #[cfg(windows)]
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+use serde::Serialize;
 use tauri::{
     command, AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder,
 };
 
+#[cfg(windows)]
+mod hotkey;
+
 pub(crate) const LABEL: &str = "clipboard-inbox";
+
+#[derive(Clone, Serialize)]
+pub(crate) struct ShortcutStatus {
+    shortcut: String,
+    active: bool,
+    default_shortcut: &'static str,
+}
 
 #[derive(Default)]
 pub(crate) struct InboxWindow {
     #[cfg(windows)]
-    hotkey_ready: AtomicBool,
+    hotkey: hotkey::Service,
     #[cfg(windows)]
     previous_window: AtomicUsize,
 }
@@ -40,22 +51,51 @@ pub(crate) fn setup(app: &AppHandle) -> tauri::Result<()> {
     );
     builder.build()?;
     #[cfg(windows)]
-    register_hotkey(app);
+    hotkey::start(app.clone());
     Ok(())
 }
 
-pub(crate) fn shortcut(app: &AppHandle) -> Option<&'static str> {
+pub(crate) fn shortcut(app: &AppHandle) -> Option<String> {
+    get_clipboard_inbox_shortcut(app.clone())
+        .filter(|status| status.active)
+        .map(|status| status.shortcut)
+}
+
+#[command]
+pub(crate) fn get_clipboard_inbox_shortcut(app: AppHandle) -> Option<ShortcutStatus> {
     #[cfg(windows)]
-    if app
-        .state::<InboxWindow>()
-        .hotkey_ready
-        .load(Ordering::Acquire)
+    return Some(app.state::<InboxWindow>().hotkey.status());
+    #[cfg(not(windows))]
     {
-        return Some("Ctrl+Alt+Shift+V");
+        let _ = app;
+        None
+    }
+}
+
+#[command]
+pub(crate) async fn set_clipboard_inbox_shortcut(
+    app: AppHandle,
+    shortcut: Option<String>,
+) -> Result<ShortcutStatus, String> {
+    #[cfg(windows)]
+    {
+        let receiver = app.state::<InboxWindow>().hotkey.request(shortcut)?;
+        receiver.await.map_err(|_| "快捷键服务已停止。")?
     }
     #[cfg(not(windows))]
-    let _ = app;
-    None
+    {
+        let _ = (app, shortcut);
+        Err("当前系统不支持全局快捷键。".into())
+    }
+}
+
+#[command]
+pub(crate) fn open_clipboard_inbox(app: AppHandle) -> Result<(), String> {
+    if app.get_webview_window(LABEL).is_none() {
+        return Err("收件箱窗口未就绪。".into());
+    }
+    show(&app);
+    Ok(())
 }
 
 pub(crate) fn show(app: &AppHandle) {
@@ -116,43 +156,4 @@ pub(crate) fn close_clipboard_inbox(window: WebviewWindow) -> Result<(), String>
     #[cfg(not(windows))]
     let _ = restore_focus;
     Ok(())
-}
-
-#[cfg(windows)]
-fn register_hotkey(app: &AppHandle) {
-    use windows::Win32::{
-        Foundation::HWND,
-        UI::{
-            Input::KeyboardAndMouse::{
-                RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT,
-            },
-            WindowsAndMessaging::{GetMessageW, MSG, WM_HOTKEY},
-        },
-    };
-
-    let app = app.clone();
-    let _ = std::thread::Builder::new()
-        .name("clipshare-inbox-hotkey".into())
-        .spawn(move || unsafe {
-            const ID: i32 = 1;
-            if let Err(error) = RegisterHotKey(
-                HWND::default(),
-                ID,
-                MOD_CONTROL | MOD_ALT | MOD_SHIFT | MOD_NOREPEAT,
-                b'V'.into(),
-            ) {
-                log::warn!("Clipboard inbox shortcut unavailable: {error}");
-                return;
-            }
-            app.state::<InboxWindow>()
-                .hotkey_ready
-                .store(true, Ordering::Release);
-            let mut message = MSG::default();
-            while GetMessageW(&mut message, HWND::default(), 0, 0).0 > 0 {
-                if message.message == WM_HOTKEY && message.wParam.0 == ID as usize {
-                    show(&app);
-                }
-            }
-            let _ = UnregisterHotKey(HWND::default(), ID);
-        });
 }

@@ -6,7 +6,7 @@ const MAX_PIN_BYTES: usize = 64 * 1024;
 #[derive(Serialize)]
 pub(crate) struct InboxSnapshot {
     auto_copy: bool,
-    shortcut: Option<&'static str>,
+    shortcut: Option<String>,
     items: Vec<InboxItem>,
 }
 
@@ -45,6 +45,34 @@ fn matching(query: &str, source: Option<IpAddr>, text: &str) -> bool {
 }
 
 impl ReceiveHistory {
+    fn delete_inbox_item(
+        &mut self,
+        id: u64,
+        pinned: bool,
+        save_pins: impl FnOnce(&[InboxPin]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let index = if pinned {
+            let Some(pin) = self.pins.iter().find(|pin| pin.id == id) else {
+                return Ok(());
+            };
+            let index = self.items.iter().rposition(|clip| {
+                clip.time == pin.time
+                    && clip.source == pin.source
+                    && matches!(&clip.content, ClipboardContent::Text(text) if *text == pin.text)
+            });
+            let pins = self.pins_after_toggle(id, true)?;
+            save_pins(&pins)?;
+            self.pins = pins;
+            index
+        } else {
+            self.items.iter().position(|clip| clip.id == id)
+        };
+        if let Some(clip) = index.and_then(|index| self.items.remove(index)) {
+            self.bytes -= Self::content_bytes(&clip.content);
+        }
+        Ok(())
+    }
+
     fn inbox_items(&self, query: &str) -> Vec<InboxItem> {
         let query = query.trim().to_lowercase();
         let mut entries = Vec::new();
@@ -146,6 +174,27 @@ impl ReceiveHistory {
         });
         Ok(pins)
     }
+}
+
+#[command]
+pub(crate) async fn delete_clipboard_inbox_item(
+    id: u64,
+    pinned: bool,
+    app: tauri::AppHandle,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let mut history = state.receive_history.lock().map_err(|_| "收件箱暂时不可用。")?;
+        history.delete_inbox_item(id, pinned, |pins| {
+            AppConfig::update(|config| {
+                config.inbox_pins = pins.to_vec();
+                Ok(())
+            })?;
+            Ok(())
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[command]
@@ -271,6 +320,42 @@ pub(crate) fn reveal_clipboard_inbox_file(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn inbox_deletion_preserves_other_records_and_reclaims_history_capacity() {
+        let mut history = ReceiveHistory::default();
+        let directory = tempfile::tempdir().unwrap();
+        let file = directory.path().join("report.txt");
+        std::fs::write(&file, "report").unwrap();
+        let path = file.to_string_lossy().into_owned();
+        let id = history.insert(ClipboardContent::Files(vec![path]), "file".into(), None).unwrap();
+        history.insert(ClipboardContent::Text("other".into()), "text".into(), None);
+
+        history.delete_inbox_item(id, false, |_| panic!("recent deletion must not write pins")).unwrap();
+        assert_eq!(history.inbox_items("")[0].preview, "other");
+        assert_eq!(history.bytes, "other".len());
+        assert!(file.is_file());
+    }
+
+    #[test]
+    fn deleting_a_pin_removes_its_original_record_only_after_persisting() {
+        let mut history = ReceiveHistory::default();
+        let text = ClipboardContent::Text("report".into());
+        let original = history.insert(text.clone(), "original".into(), None).unwrap();
+        let duplicate = history.insert(text, "later".into(), None).unwrap();
+        history.pins = history.pins_after_toggle(original, false).unwrap();
+        let pin = history.pins[0].id;
+        assert!(history.delete_inbox_item(pin, true, |_| Err("disk full".into())).is_err());
+        assert!(history.inbox_items("")[0].pinned);
+        history.delete_inbox_item(pin, true, |pins| {
+            assert!(pins.is_empty());
+            Ok(())
+        }).unwrap();
+        let recent = history.inbox_items("");
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, duplicate);
+        assert!(!recent[0].pinned);
+    }
 
     #[test]
     fn inbox_preferences_restore_without_exposing_pinned_text_in_general_settings() {

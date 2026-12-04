@@ -195,6 +195,7 @@
 .inbox-actions { justify-content: space-between; gap: 5px; }
 .inbox-item-actions { gap: 4px; }
 .inbox-actions button { white-space: nowrap; }
+.inbox-actions .inbox-delete:hover:not(:disabled) { color: var(--danger); }
 .inbox-actions .inbox-mode { padding-left: 0; color: var(--muted); }
 .inbox-switch {
   position: relative;

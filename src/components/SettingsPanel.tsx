@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { Button, Form, Input, InputNumber, Switch } from 'antd'
 import { invoke } from '@tauri-apps/api/core'
 import { errorText, type Config } from '../connection'
+import { InboxSettings } from './InboxSettings'
 
 const savedFields = [
   'wechat_session_filter', 'wechat_preview_limit', 'wechat_show_content', 'minimize_to_tray', 'autostart',
@@ -64,6 +65,7 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
       }}
     >
       <div className="settings-groups">
+        <InboxSettings />
         <section aria-labelledby="wechat-settings">
           <h2 id="wechat-settings">微信消息</h2>
           <Form.Item name="wechat_enabled" label="监听本机微信" valuePropName="checked" extra="在运行微信的设备上开启，切换立即生效。">

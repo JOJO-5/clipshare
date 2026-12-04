@@ -1,6 +1,6 @@
 use std::{
     fs::{self, File},
-    io::{self, Read, Write},
+    io::{self, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
@@ -18,6 +18,7 @@ use tauri_plugin_shell::ShellExt;
 use crate::config::{AppConfig, SendTarget};
 
 mod batch;
+mod resume;
 #[cfg(windows)]
 pub(crate) mod windows_picker;
 #[cfg(windows)]
@@ -42,6 +43,7 @@ struct Offer {
 enum Request {
     File(Offer),
     Batch(batch::Manifest),
+    Resumable(resume::Offer),
 }
 
 #[derive(Clone, Serialize)]
@@ -76,6 +78,7 @@ enum ReceivePhase {
     Complete,
     Declined,
     Failed,
+    Interrupted,
 }
 
 #[derive(Clone, Serialize)]
@@ -86,6 +89,11 @@ pub(crate) struct IncomingTransfer {
     received: u64,
     phase: ReceivePhase,
     detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file_progress: Option<resume::FileProgress>,
+    completed_files: usize,
+    failed_files: usize,
+    can_reveal: bool,
 }
 
 struct Incoming {
@@ -99,6 +107,7 @@ struct ReceiverState {
     claimed: AtomicBool,
     next_id: AtomicU64,
     incoming: Mutex<Option<Incoming>>,
+    resumable: Mutex<resume::Sessions>,
 }
 
 struct Listener {
@@ -118,6 +127,7 @@ pub(crate) struct QuickTransferState {
     outgoing: Arc<Mutex<Option<Outgoing>>>,
     draft: Mutex<Option<QuickDraft>>,
     recent_target: Mutex<Option<SendTarget>>,
+    retry_job: Arc<Mutex<Option<resume::Job>>>,
 }
 
 #[derive(Clone, Serialize)]
@@ -171,6 +181,20 @@ pub(crate) struct QuickProgress {
     sent: u64,
     total: u64,
     waiting: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    file: Option<resume::FileProgress>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<resume::FileProgress>>,
+    reconnecting: bool,
+}
+
+#[derive(Serialize)]
+pub(crate) struct QuickSendResult {
+    complete: bool,
+    retry_id: Option<resume::TransferId>,
+    detail: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    files: Option<Vec<resume::FileProgress>>,
 }
 
 fn changed(app: &AppHandle) {
@@ -337,10 +361,34 @@ pub(crate) async fn send_quick_files(
     target: SendTarget,
     progress: Channel<QuickProgress>,
     app: AppHandle,
-    state: State<'_, QuickTransferState>,
-) -> Result<(), String> {
+) -> Result<QuickSendResult, String> {
     let target = target.normalized()?;
+    run_quick_send(app, progress, SendJob::New(paths, target)).await
+}
+
+#[command]
+pub(crate) async fn retry_quick_send(
+    id: resume::TransferId,
+    file: Option<usize>,
+    progress: Channel<QuickProgress>,
+    app: AppHandle,
+) -> Result<QuickSendResult, String> {
+    run_quick_send(app, progress, SendJob::Retry(id, file)).await
+}
+
+enum SendJob {
+    New(Vec<PathBuf>, SendTarget),
+    Retry(resume::TransferId, Option<usize>),
+}
+
+async fn run_quick_send(
+    app: AppHandle,
+    progress: Channel<QuickProgress>,
+    task: SendJob,
+) -> Result<QuickSendResult, String> {
+    let state = app.state::<QuickTransferState>();
     let outgoing = Arc::clone(&state.outgoing);
+    let retry_job = Arc::clone(&state.retry_job);
     let cancelled = Arc::new(AtomicBool::new(false));
     {
         let mut active = outgoing.lock().unwrap();
@@ -353,27 +401,205 @@ pub(crate) async fn send_quick_files(
         });
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let result = send_paths(&paths, &target, &outgoing, &cancelled, |point| {
+        let report = |point| {
             let _ = progress.send(point);
-        });
+        };
+        let result = match task {
+            SendJob::New(paths, target) => {
+                retry_job.lock().unwrap().take();
+                let prepared = resume::Job::new(&paths, target.clone(), &cancelled);
+                match probe_resume(&target, &outgoing, &cancelled) {
+                    Ok(Some(stream)) => match prepared {
+                        Ok(job) => finish_resumable_send(job, Some(stream), None, &outgoing, &retry_job, &cancelled, &app, &report),
+                        Err(error) => Err(format!("无法准备快传。{error}")),
+                    },
+                    Ok(None) => {
+                        // The previous receiver has time to close its unrecognized capability probe.
+                        thread::sleep(Duration::from_millis(100));
+                        let result = send_paths(&paths, &target, &outgoing, &cancelled, report);
+                        log_send(&app, &target, &result);
+                        result.map(|_| QuickSendResult { complete: true, retry_id: None, detail: None, files: None })
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            }
+            SendJob::Retry(id, file) => {
+                let job = {
+                    let mut saved = retry_job.lock().unwrap();
+                    if saved.as_ref().is_some_and(|job| job.offer.id == id && job.can_retry(file)) {
+                        saved.take()
+                    } else {
+                        None
+                    }
+                };
+                match job {
+                    Some(job) => finish_resumable_send(job, None, file, &outgoing, &retry_job, &cancelled, &app, &report),
+                    None => Err("没有可继续传输的快传记录。".into()),
+                }
+            }
+        };
         outgoing.lock().unwrap().take();
         if cancelled.load(Ordering::Acquire) && result.is_err() {
             Err("已取消发送。".into())
         } else {
-            if result.is_ok() {
-                remember_quick_destination(&app, &target);
-            }
-            let mut log = match &result {
-                Ok(offer) => crate::logger::LogEntry::send("file", &format!("快传 · {}", offer.name), offer.bytes),
-                Err(error) => crate::logger::LogEntry::error(error),
-            };
-            log.destination = Some(target.to_string());
-            record(&app, log, "clipboard-changed");
-            result.map(|_| ())
+            result
         }
     })
     .await
     .map_err(|cause| cause.to_string())?
+}
+
+fn log_send(app: &AppHandle, target: &SendTarget, result: &Result<TransferSummary, String>) {
+    if result.is_ok() {
+        remember_quick_destination(app, target);
+    }
+    let mut log = match result {
+        Ok(offer) => crate::logger::LogEntry::send("file", &format!("快传 · {}", offer.name), offer.bytes),
+        Err(error) => crate::logger::LogEntry::error(error),
+    };
+    log.destination = Some(target.to_string());
+    record(app, log, "clipboard-changed");
+}
+
+fn finish_resumable_send(
+    mut job: resume::Job,
+    stream: Option<TcpStream>,
+    file: Option<usize>,
+    outgoing: &Mutex<Option<Outgoing>>,
+    retry_job: &Mutex<Option<resume::Job>>,
+    cancelled: &AtomicBool,
+    app: &AppHandle,
+    progress: &impl Fn(QuickProgress),
+) -> Result<QuickSendResult, String> {
+    if !job.approved {
+        progress(QuickProgress {
+            sent: 0, total: job.summary.bytes, waiting: true, file: None,
+            files: Some(job.file_states()), reconnecting: false,
+        });
+    }
+    let result = send_resumable(&mut job, stream, file, outgoing, cancelled, progress);
+    let detail = if cancelled.load(Ordering::Acquire) && result.is_err() {
+        Some("已取消发送。".to_owned())
+    } else {
+        match &result {
+            Ok(true) => None,
+            Ok(false) => Some("部分文件未保存。可以重试失败文件。".to_owned()),
+            Err(error) => Some(error.to_string()),
+        }
+    };
+    let retry_id = (job.approved && !matches!(result, Ok(true))).then_some(job.offer.id);
+    let files = Some(job.file_states());
+    let logged = detail.clone().map_or_else(|| Ok(job.summary.clone()), Err);
+    if !cancelled.load(Ordering::Acquire) {
+        log_send(app, &job.target, &logged);
+    }
+    if retry_id.is_some() {
+        *retry_job.lock().unwrap() = Some(job);
+    }
+    if let Some(error) = detail.as_ref().filter(|_| retry_id.is_none()) {
+        return Err(error.clone());
+    }
+    Ok(QuickSendResult { complete: detail.is_none(), retry_id, detail, files })
+}
+
+fn send_resumable(
+    job: &mut resume::Job,
+    mut first_stream: Option<TcpStream>,
+    file: Option<usize>,
+    outgoing: &Mutex<Option<Outgoing>>,
+    cancelled: &AtomicBool,
+    progress: &impl Fn(QuickProgress),
+) -> io::Result<bool> {
+    let total = job.summary.bytes;
+    let report = |sent, waiting, reconnecting, file, files| {
+        progress(QuickProgress { sent, total, waiting, reconnecting, file, files });
+    };
+    const RETRIES: [u64; 4] = [10, 30, 80, 120];
+    for attempt in 0..=RETRIES.len() {
+        if cancelled.load(Ordering::Acquire) {
+            return Err(io::ErrorKind::Interrupted.into());
+        }
+        let result = (|| {
+            let mut stream = match first_stream.take() {
+                Some(stream) => stream,
+                None => probe_resume(&job.target, outgoing, cancelled)?
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::ConnectionAborted, "等待对方重新开启快传。"))?,
+            };
+            let mut offer = job.offer.clone();
+            offer.resume = job.approved;
+            offer.only = file;
+            let body = serde_json::to_vec(&offer)?;
+            if body.len() > batch::MAX_MANIFEST {
+                return Err(io::Error::new(io::ErrorKind::InvalidInput, "批次清单过大，请拆成几批发送。"));
+            }
+            write_body(&mut stream, &body)?;
+            report(job.current_bytes(), !job.approved, false, None, None);
+            stream.set_read_timeout(Some(if job.approved { IO_TIMEOUT } else { APPROVAL_TIMEOUT + Duration::from_secs(2) }))?;
+            match resume::read_status(&mut stream)? {
+                ACCEPTED => job.approved = true,
+                resume::SESSION_EXPIRED => {
+                    job.approved = false;
+                    return Err(io::Error::new(io::ErrorKind::NotFound, "对方的续传记录已失效，请确认已收到的文件后重新选择文件发送。"));
+                }
+                _ => return Err(io::Error::new(io::ErrorKind::PermissionDenied, "对方未接受快传请求。")),
+            }
+            stream.set_read_timeout(Some(IO_TIMEOUT))?;
+            let mut delivered = Instant::now();
+            let mut updates = std::collections::BTreeMap::new();
+            let mut latest = None;
+            let result = job.send(&mut stream, file, cancelled, |sent, file| {
+                updates.insert(file.index, file.clone());
+                if file.phase == resume::FilePhase::Verifying || delivered.elapsed() >= PROGRESS_INTERVAL {
+                    report(sent, false, false, Some(file.clone()), Some(std::mem::take(&mut updates).into_values().collect()));
+                    delivered = Instant::now();
+                    latest = None;
+                } else {
+                    latest = Some((sent, file.clone()));
+                }
+            });
+            if let Some((sent, file)) = latest {
+                report(sent, false, false, Some(file), Some(updates.into_values().collect()));
+            }
+            result
+        })();
+        match result {
+            Err(error) if job.approved && attempt < RETRIES.len() && resume::reconnectable(&error) => {
+                report(job.current_bytes(), false, true, None, None);
+                for _ in 0..RETRIES[attempt] {
+                    if cancelled.load(Ordering::Acquire) {
+                        return Err(io::ErrorKind::Interrupted.into());
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+            }
+            result => return result,
+        }
+    }
+    unreachable!("the final connection attempt always returns")
+}
+
+fn probe_resume(
+    target: &SendTarget,
+    outgoing: &Mutex<Option<Outgoing>>,
+    cancelled: &AtomicBool,
+) -> io::Result<Option<TcpStream>> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    let mut stream = connect(target).map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))?;
+    configure(&stream)?;
+    remember_stream(&stream, outgoing, cancelled)?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut reply = [0; resume::HELLO.len()];
+    if stream.write_all(resume::MAGIC).and_then(|()| stream.read_exact(&mut reply)).is_ok()
+        && &reply == resume::HELLO
+    {
+        stream.set_read_timeout(Some(IO_TIMEOUT))?;
+        Ok(Some(stream))
+    } else {
+        let _ = stream.shutdown(Shutdown::Both);
+        Ok(None)
+    }
 }
 
 fn remember_quick_peer(
@@ -417,7 +643,12 @@ fn listen(
     receiver: Arc<ReceiverState>,
     app: AppHandle,
 ) {
+    let mut pruned = Instant::now();
     while !stop.load(Ordering::Acquire) {
+        if pruned.elapsed() >= Duration::from_secs(60) {
+            receiver.resumable.lock().unwrap().prune();
+            pruned = Instant::now();
+        }
         match socket.accept() {
             Ok((mut stream, peer)) => {
                 if receiver.claimed.swap(true, Ordering::AcqRel) {
@@ -430,7 +661,6 @@ fn listen(
                     let received = receive_file(&mut stream, peer.ip().to_string(), &receiver, &stopped, &app);
                     receiver.claimed.store(false, Ordering::Release);
                     if let Some(entry) = received {
-                        let _ = stream.write_all(&[COMPLETE]);
                         remember_quick_peer(peer.ip(), |config| &mut config.last_quick_source);
                         record(&app, entry, "clipboard-received");
                     }
@@ -455,34 +685,62 @@ fn receive_file(
     app: &AppHandle,
 ) -> Option<crate::logger::LogEntry> {
     configure(stream).ok()?;
-    let (request, file) = read_request(stream).ok()?;
+    let (request, file) = read_offer(stream).ok()?;
+    let mut resumed_session = None;
+    if let Request::Resumable(offer) = &request {
+        if offer.resume {
+            resumed_session = receiver.resumable.lock().unwrap().take(&peer, offer);
+            if resumed_session.is_none() {
+                let _ = stream.write_all(&[resume::SESSION_EXPIRED]);
+                return None;
+            }
+        }
+    }
+    let resumed = resumed_session.is_some();
+    let (received, completed_files, failed_files) = resumed_session.as_ref().map_or((0, 0, 0), resume::Session::counts);
+    let saved_path = resumed_session.as_ref().and_then(resume::Session::saved).map(Path::to_owned);
     let id = receiver.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (decide, decision) = mpsc::sync_channel(1);
     {
         let mut incoming = receiver.incoming.lock().unwrap();
         if stopped.load(Ordering::Acquire) {
+            if let Some(session) = resumed_session {
+                receiver.resumable.lock().unwrap().store(peer, session);
+            }
             return None;
         }
         *incoming = Some(Incoming {
             view: IncomingTransfer {
                 id,
-                peer,
+                peer: peer.clone(),
                 file: file.clone(),
-                received: 0,
-                phase: ReceivePhase::Waiting,
+                received,
+                phase: if resumed { ReceivePhase::Receiving } else { ReceivePhase::Waiting },
                 detail: None,
+                file_progress: None,
+                completed_files,
+                failed_files,
+                can_reveal: saved_path.is_some(),
             },
-            decision: Some(decide),
-            saved_path: None,
+            decision: (!resumed).then_some(decide),
+            saved_path,
         });
     }
     changed(app);
-    crate::tray::refresh_quick_alert(app);
-    #[cfg(windows)]
-    crate::tray::notify_quick_request(app, id);
+    if !resumed {
+        crate::tray::refresh_quick_alert(app);
+        #[cfg(windows)]
+        crate::tray::notify_quick_request(app, id);
+    }
 
-    let outcome = match wait_for_decision(stream, &decision) {
-        Ok(true) => receive_approved(stream, &request, file.bytes, receiver, app).map(Some),
+    let approval = if resumed { Ok(true) } else { wait_for_decision(stream, &decision) };
+    let outcome = match approval {
+        Ok(true) => {
+            if let Request::Resumable(offer) = &request {
+                return receive_resumable(stream, offer, resumed_session, peer, file, receiver, app);
+            }
+            receive_approved(stream, &request, file.bytes, receiver, app).map(Some)
+        }
         Ok(false) => {
             let _ = stream.write_all(&[0]);
             Ok(None)
@@ -498,6 +756,7 @@ fn receive_file(
             Ok(Some(saved)) => {
                 request.view.phase = ReceivePhase::Complete;
                 request.saved_path = Some(saved.clone());
+                request.view.can_reveal = true;
                 if let Some(name) = saved.file_name().and_then(|item| item.to_str()).filter(|_| file.batch.is_none()) {
                     request.view.file.name = name.to_owned();
                 }
@@ -512,6 +771,83 @@ fn receive_file(
     changed(app);
     crate::tray::refresh_quick_alert(app);
     let saved = outcome.ok().flatten()?;
+    let _ = stream.write_all(&[COMPLETE]);
+    Some(received_log(stream, &file, saved))
+}
+
+fn receive_resumable(
+    stream: &mut TcpStream,
+    offer: &resume::Offer,
+    session: Option<resume::Session>,
+    peer: String,
+    file: TransferSummary,
+    receiver: &ReceiverState,
+    app: &AppHandle,
+) -> Option<crate::logger::LogEntry> {
+    if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
+        request.view.phase = ReceivePhase::Receiving;
+    }
+    changed(app);
+    crate::tray::refresh_quick_alert(app);
+    let session = session.map_or_else(|| resume::Session::new(offer.clone(), &download_folder()), Ok);
+    let mut session = match session {
+        Ok(session) => session,
+        Err(error) => {
+            let _ = stream.write_all(&[0]);
+            if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
+                request.view.phase = ReceivePhase::Failed;
+                request.view.detail = Some(format!("无法打开接收目录。{error}"));
+            }
+            changed(app);
+            return None;
+        }
+    };
+    let mut updated = Instant::now();
+    let result = session.receive(stream, offer, |received, completed, failed, progress| {
+        if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
+            request.view.received = received;
+            request.view.completed_files = completed;
+            request.view.failed_files = failed;
+            request.view.file_progress = Some(progress.clone());
+        }
+        if progress.phase == resume::FilePhase::Verifying || updated.elapsed() >= PROGRESS_INTERVAL {
+            changed(app);
+            updated = Instant::now();
+        }
+    });
+    let complete = session.complete();
+    let saved = session.saved().map(Path::to_owned);
+    if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
+        request.saved_path = saved.clone();
+        request.view.can_reveal = saved.is_some();
+        request.view.phase = if complete { ReceivePhase::Complete } else { ReceivePhase::Interrupted };
+        request.view.detail = if complete { None } else {
+            match result {
+                Ok(()) => Some("有文件尚未保存，等待发送方继续或重试。".into()),
+                Err(error) if resume::reconnectable(&error) => Some("连接中断，等待发送方续传。".into()),
+                Err(error) => Some(format!("接收暂停，发送方可重试。{error}")),
+            }
+        };
+        if complete {
+            request.view.received = file.bytes;
+            if let Some(name) = saved.as_ref().and_then(|path| path.file_name()).and_then(|name| name.to_str())
+                .filter(|_| file.batch.is_none()) {
+                request.view.file.name = name.to_owned();
+            }
+        }
+    }
+    let entry = if complete && !session.logged {
+        session.logged = true;
+        saved.map(|path| received_log(stream, &file, path))
+    } else {
+        None
+    };
+    receiver.resumable.lock().unwrap().store(peer, session);
+    changed(app);
+    entry
+}
+
+fn received_log(stream: &TcpStream, file: &TransferSummary, saved: PathBuf) -> crate::logger::LogEntry {
     let mut entry = crate::logger::LogEntry::recv(
         "file", &format!("快传 · {}", file.batch.as_ref().map_or_else(
             || saved.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -520,7 +856,7 @@ fn receive_file(
     );
     entry.source = stream.peer_addr().ok().map(|address| address.ip());
     entry.set_received_file(saved);
-    Some(entry)
+    entry
 }
 
 fn wait_for_decision(stream: &TcpStream, decision: &mpsc::Receiver<bool>) -> Result<bool, String> {
@@ -574,6 +910,7 @@ fn receive_approved(
         Request::File(offer) => receive_payload(stream, offer, &directory, progress),
         Request::Batch(manifest) => manifest.receive(stream, &directory, total, progress)
             .map_err(|error| format!("批次未保存。{error}")),
+        Request::Resumable(_) => unreachable!("resumable offers are handled separately"),
     }
 }
 
@@ -643,15 +980,7 @@ fn send_paths(
     }
     let mut stream = connect(target)?;
     configure(&stream).map_err(|cause| cause.to_string())?;
-    {
-        let mut active = outgoing.lock().unwrap();
-        if cancelled.load(Ordering::Acquire) {
-            return Err("已取消发送。".into());
-        }
-        if let Some(sender) = active.as_mut() {
-            sender.stream = Some(stream.try_clone().map_err(|cause| cause.to_string())?);
-        }
-    }
+    remember_stream(&stream, outgoing, cancelled).map_err(|error| error.to_string())?;
 
     let approval_help = if summary.batch.is_some() {
         "没有收到整批接收确认。请确认对方的 ClipShare 支持多文件和文件夹快传，并已开启快传接收。"
@@ -672,6 +1001,9 @@ fn send_paths(
             sent,
             total: summary.bytes,
             waiting,
+            file: None,
+            files: None,
+            reconnecting: false,
         })
     };
     report(0, true);
@@ -717,16 +1049,43 @@ fn send_payload(
     stream: &mut TcpStream,
     total: u64,
     cancelled: &AtomicBool,
+    report: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    send_payload_from(file, stream, 0, total, cancelled, report)
+}
+
+fn send_payload_from(
+    file: &mut File,
+    stream: &mut TcpStream,
+    start: u64,
+    total: u64,
+    cancelled: &AtomicBool,
     mut report: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
     if cancelled.load(Ordering::Acquire) {
         return Err(io::ErrorKind::Interrupted.into());
     }
     #[cfg(windows)]
-    if windows_send::try_send(file, stream, total, cancelled, &mut report)? {
+    if windows_send::try_send(file, stream, start, total, cancelled, &mut report)? {
         return Ok(());
     }
+    file.seek(SeekFrom::Start(start))?;
     copy_exact_bytes(file, stream, total, report)
+}
+
+fn remember_stream(
+    stream: &TcpStream,
+    outgoing: &Mutex<Option<Outgoing>>,
+    cancelled: &AtomicBool,
+) -> io::Result<()> {
+    let mut active = outgoing.lock().unwrap();
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    if let Some(sender) = active.as_mut() {
+        sender.stream = Some(stream.try_clone()?);
+    }
+    Ok(())
 }
 
 fn connect(target: &SendTarget) -> Result<TcpStream, String> {
@@ -749,17 +1108,35 @@ fn configure(stream: &TcpStream) -> io::Result<()> {
 
 fn write_request(writer: &mut impl Write, magic: &[u8; 4], body: &[u8]) -> io::Result<()> {
     writer.write_all(magic)?;
+    write_body(writer, body)
+}
+
+fn write_body(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
     writer.write_all(&(body.len() as u32).to_be_bytes())?;
     writer.write_all(body)
 }
 
+fn read_offer(stream: &mut TcpStream) -> io::Result<(Request, TransferSummary)> {
+    let mut magic = [0; 4];
+    stream.read_exact(&mut magic)?;
+    if &magic == resume::MAGIC {
+        stream.write_all(resume::HELLO)?;
+    }
+    read_request_body(stream, &magic)
+}
+
+#[cfg(test)]
 fn read_request(reader: &mut impl Read) -> io::Result<(Request, TransferSummary)> {
     let mut magic = [0; 4];
-    let mut size = [0; 4];
     reader.read_exact(&mut magic)?;
-    let limit = match &magic {
+    read_request_body(reader, &magic)
+}
+
+fn read_request_body(reader: &mut impl Read, magic: &[u8; 4]) -> io::Result<(Request, TransferSummary)> {
+    let mut size = [0; 4];
+    let limit = match magic {
         MAGIC => MAX_OFFER,
-        batch::MAGIC => batch::MAX_MANIFEST,
+        batch::MAGIC | resume::MAGIC => batch::MAX_MANIFEST,
         _ => return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid quick transfer version")),
     };
     reader.read_exact(&mut size)?;
@@ -772,7 +1149,12 @@ fn read_request(reader: &mut impl Read) -> io::Result<(Request, TransferSummary)
     }
     let mut body = vec![0; size];
     reader.read_exact(&mut body)?;
-    if &magic == batch::MAGIC {
+    if magic == resume::MAGIC {
+        let offer: resume::Offer = serde_json::from_slice(&body).map_err(io::Error::other)?;
+        let summary = offer.summary()?;
+        return Ok((Request::Resumable(offer), summary));
+    }
+    if magic == batch::MAGIC {
         let manifest = serde_json::from_slice(&body).map_err(io::Error::other)?;
         let summary = TransferSummary::batch(&manifest)?;
         return Ok((Request::Batch(manifest), summary));
@@ -878,6 +1260,79 @@ mod tests {
         cell::RefCell,
         io::{Seek, SeekFrom},
     };
+
+    #[test]
+    fn the_capability_probe_falls_back_to_an_unmodified_legacy_connection() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let path = source.path().join("report.txt");
+        fs::write(&path, b"legacy transfer").unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = SendTarget { ip: addr.ip().to_string(), port: addr.port() };
+        let cancelled = AtomicBool::new(false);
+        let outgoing = Mutex::new(None);
+        let receive = thread::spawn(move || {
+            let (mut probe, _) = listener.accept().unwrap();
+            let mut magic = [0; 4];
+            probe.read_exact(&mut magic).unwrap();
+            assert_eq!(&magic, resume::MAGIC);
+            drop(probe);
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            let (Request::File(file), _) = read_request(&mut stream).unwrap() else { panic!("expected CSQ1") };
+            let saved = receive_payload(&mut stream, &file, output.path(), |_| Ok(())).unwrap();
+            stream.write_all(&[COMPLETE]).unwrap();
+            assert_eq!(fs::read(saved).unwrap(), b"legacy transfer");
+        });
+        assert!(probe_resume(&target, &outgoing, &cancelled).unwrap().is_none());
+        send_paths(&[path], &target, &outgoing, &cancelled, |_| {}).unwrap();
+        receive.join().unwrap();
+    }
+
+    #[test]
+    fn sender_automatically_reconnects_after_the_receiver_cuts_the_stream() {
+        let source = tempfile::tempdir().unwrap();
+        let output = tempfile::tempdir().unwrap();
+        let path = source.path().join("resume.bin");
+        let bytes = vec![77; TRANSFER_BUFFER_SIZE + 51];
+        fs::write(&path, &bytes).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let target = SendTarget { ip: addr.ip().to_string(), port: addr.port() };
+        let cancelled = AtomicBool::new(false);
+        let outgoing = Mutex::new(None);
+        let receive = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            let (Request::Resumable(offer), _) = read_offer(&mut stream).unwrap() else { panic!("expected CSQ3") };
+            assert!(!offer.resume);
+            let disconnect = stream.try_clone().unwrap();
+            let mut session = resume::Session::new(offer.clone(), output.path()).unwrap();
+            assert!(session.receive(&mut stream, &offer, |_, _, _, file| {
+                if file.done == file.total {
+                    let _ = disconnect.shutdown(Shutdown::Both);
+                }
+            }).is_err());
+            let (mut stream, _) = listener.accept().unwrap();
+            configure(&stream).unwrap();
+            let (Request::Resumable(offer_for_retry), _) = read_offer(&mut stream).unwrap() else { panic!("expected CSQ3") };
+            assert!(offer_for_retry.resume);
+            assert_eq!(offer_for_retry.id, offer.id);
+            session.receive(&mut stream, &offer_for_retry, |_, _, _, _| {}).unwrap();
+            fs::read(session.saved().unwrap()).unwrap()
+        });
+        let mut job = resume::Job::new(&[path], target.clone(), &cancelled).unwrap();
+        let first = probe_resume(&target, &outgoing, &cancelled).unwrap().unwrap();
+        let reconnecting = AtomicBool::new(false);
+        assert!(send_resumable(&mut job, Some(first), None, &outgoing, &cancelled, &|progress| {
+            if progress.reconnecting {
+                reconnecting.store(true, Ordering::Relaxed);
+            }
+        }).unwrap());
+        assert!(reconnecting.load(Ordering::Relaxed));
+        assert_eq!(receive.join().unwrap(), bytes);
+    }
 
     #[test]
     fn streams_more_than_the_clipboard_limit_with_a_fixed_buffer() {

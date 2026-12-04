@@ -11,10 +11,58 @@ import { useNearby } from '../nearby'
 import { NearbyScanStatus, type RadarTransferPhase } from './NearbyScanStatus'
 import { NearbyDeviceCard, NearbyDeviceList } from './NearbyDeviceCard'
 import { RemoteDiscovery } from './RemoteDiscovery'
-import { fileSize, progressPercent, QUICK_PORT, type QuickProgress, type useQuickTransfer } from '../quickTransfer'
+import {
+  fileSize, progressPercent, QUICK_PORT, type QuickFile, type QuickProgress, type QuickSendResult, type useQuickTransfer,
+} from '../quickTransfer'
 
 type Transfer = ReturnType<typeof useQuickTransfer>
-type OutgoingTransfer = { phase: 'starting' | RadarTransferPhase; progress?: QuickProgress }
+type OutgoingTransfer = {
+  phase: 'starting' | 'reconnecting' | 'interrupted' | RadarTransferPhase
+  progress?: QuickProgress
+  files: Record<number, QuickFile>
+  retryId?: number[]
+  rate?: number
+}
+
+const filePhaseLabels: Record<QuickFile['phase'], string> = {
+  pending: '待传输', verifying: '校验断点中', transferring: '传输中', complete: '已保存', failed: '未完成',
+}
+
+function remainingTime(seconds: number) {
+  const rounded = Math.ceil(seconds)
+  const minutes = Math.floor(rounded / 60)
+  return minutes ? `${minutes} 分 ${rounded % 60} 秒` : `${rounded} 秒`
+}
+
+function FileDetails({ files, retryId, busy, onRetry }: {
+  files: Record<number, QuickFile>
+  retryId?: number[]
+  busy: boolean
+  onRetry: (id: number[], index: number) => void
+}) {
+  const [limit, setLimit] = useState(40)
+  const items = Object.values(files)
+  if (!items.length) return null
+  const saved = items.filter(item => item.phase === 'complete').length
+  const failed = items.filter(item => item.phase === 'failed')
+  const ordered = retryId ? [...failed, ...items.filter(item => item.phase !== 'failed')] : items
+  return (
+    <details className="quick-file-details" open={retryId ? true : undefined}>
+      <summary>文件明细 · 已保存 {saved}/{items.length}{failed.length ? ` · ${failed.length} 项未完成` : ''}</summary>
+      <ul>
+        {ordered.slice(0, limit).map(file => <li key={file.index}>
+          <div className="quick-file-info">
+            <strong className="quick-filename" title={file.name}>{file.name}</strong>
+            <span className="hint">{file.detail || `${filePhaseLabels[file.phase]} · ${fileSize(file.total)}`}</span>
+          </div>
+          {retryId && file.phase === 'failed' && <Button size="small" disabled={busy}
+            aria-label={`重试 ${file.name}`} onClick={() => onRetry(retryId, file.index)}>重试</Button>}
+        </li>)}
+      </ul>
+      {ordered.length > limit && <Button size="small" type="text" onClick={() => setLimit(limit + 40)}>显示更多文件</Button>}
+    </details>
+  )
+}
 
 function itemName(path: string) {
   return path.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || path
@@ -116,7 +164,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   const selectedAddress = target && displayAddress(target)
   const selectedDevice = devices.find(device => `${device.ip}:${device.quick_port}` === selectedAddress)
   const selectedName = selectedDevice && (selectedDevice.name.trim() || 'ClipShare')
-  const sending = outgoing !== undefined && outgoing.phase !== 'complete'
+  const sending = outgoing !== undefined && outgoing.phase !== 'complete' && outgoing.phase !== 'interrupted'
   const recentAddress = state.recent_target && displayAddress(state.recent_target)
   const typedPath = manualPath.trim().replace(/^"(.*)"$/, '$1')
   const selection = Array.from(new Set(typedPath ? [...paths, typedPath] : paths))
@@ -204,25 +252,59 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
     }
   }, [active, sending, addPaths])
 
-  const send = async () => {
-    if (!selection.length || sending || picking) return
-    if (!target) {
+  const send = async (retry?: { id: number[]; index?: number }) => {
+    if (sending || picking || (!retry && !selection.length)) return
+    if (!retry && !target) {
       setError('请选择附近设备，或输入有效的快传地址。')
       return
     }
-    setOutgoing({ phase: 'starting' })
+    setOutgoing(previous => ({
+      phase: 'starting',
+      files: retry ? previous?.files ?? {} : {},
+    }))
     setError('')
     let listening = true
+    let sample: { time: number; index: number; bytes: number } | undefined
+    let rate: number | undefined
     try {
       const channel = new Channel<QuickProgress>(progress => {
         if (!listening) return
-        const phase = progress.waiting ? 'waiting' : progress.sent === progress.total ? 'saving' : 'transferring'
-        setOutgoing({ phase, progress })
+        const phase = progress.reconnecting ? 'reconnecting' : progress.waiting ? 'waiting'
+          : progress.sent === progress.total && progress.file?.phase !== 'failed' ? 'saving' : 'transferring'
+        const file = progress.file
+        if (file?.phase === 'transferring') {
+          const time = performance.now()
+          if (!sample || sample.index !== file.index || file.done < sample.bytes) {
+            sample = { time, index: file.index, bytes: file.done }
+            rate = undefined
+          } else if (time - sample.time >= 200 && file.done > sample.bytes) {
+            const instant = (file.done - sample.bytes) * 1000 / (time - sample.time)
+            rate = rate === undefined ? instant : rate * .7 + instant * .3
+            sample = { time, index: file.index, bytes: file.done }
+          }
+        } else if (progress.waiting || progress.reconnecting) {
+          sample = undefined
+          rate = undefined
+        }
+        const speed = rate
+        setOutgoing(previous => {
+          const files = progress.files ? { ...previous?.files, ...Object.fromEntries(progress.files.map(item => [item.index, item])) }
+            : previous?.files ?? {}
+          return { phase, progress, rate: speed, files }
+        })
       })
-      await invoke('send_quick_files', { paths: selection, target, progress: channel })
-      setOutgoing({ phase: 'complete' })
+      const result = retry
+        ? await invoke<QuickSendResult>('retry_quick_send', { id: retry.id, file: retry.index ?? null, progress: channel })
+        : await invoke<QuickSendResult>('send_quick_files', { paths: selection, target, progress: channel })
+      setOutgoing(previous => ({
+        files: result.files ? Object.fromEntries(result.files.map(file => [file.index, file])) : previous?.files ?? {},
+        progress: previous?.progress,
+        phase: result.complete ? 'complete' : 'interrupted',
+        retryId: result.retry_id ?? undefined,
+      }))
+      if (result.detail) setError(result.detail)
     } catch (cause) {
-      setOutgoing(undefined)
+      setOutgoing(previous => retry && previous ? { ...previous, phase: 'interrupted', retryId: retry.id } : undefined)
       setError(errorText(cause))
     } finally {
       listening = false
@@ -257,7 +339,18 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
     transferring: '正在发送',
     saving: '等待对方保存',
     complete: '发送成功',
+    reconnecting: '连接中断 · 正在尝试续传',
+    interrupted: '有文件待继续传输',
   }
+  const progressDetail = outgoing?.progress && !outgoing.progress.waiting
+    ? [
+      (outgoing.progress.file?.phase === 'transferring' || outgoing.progress.file?.phase === 'verifying')
+        && outgoing.progress.file.name,
+      `${fileSize(outgoing.progress.sent)} / ${fileSize(outgoing.progress.total)}`,
+      outgoing.rate && outgoing.phase === 'transferring'
+        && `${fileSize(outgoing.rate)}/s · 约剩 ${remainingTime((outgoing.progress.total - outgoing.progress.sent) / outgoing.rate)}`,
+    ].filter(Boolean).join(' · ')
+    : selectedName || selectedAddress || undefined
 
   return (
     <section className="quick-panel" aria-label="文件快传">
@@ -318,16 +411,18 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
               setError('')
             }} />
           {outgoing && (
-            <TransferFeedback
-              label={sendLabel[outgoing.phase]}
-              phase={outgoing.phase === 'complete' ? 'complete' : outgoing.phase === 'transferring' ? 'moving' : 'pending'}
-              detail={outgoing.phase === 'complete' ? `${selectedName || selectedAddress} 已保存文件`
-                : outgoing.progress && !outgoing.progress.waiting
-                  ? `${fileSize(outgoing.progress.sent)} / ${fileSize(outgoing.progress.total)}`
-                  : selectedName || selectedAddress || undefined}
-              percent={outgoing.progress && !outgoing.progress.waiting
-                ? progressPercent(outgoing.progress.sent, outgoing.progress.total) : undefined}
-            />
+            <>
+              <TransferFeedback
+                label={outgoing.phase === 'transferring' && outgoing.progress?.file?.phase === 'verifying'
+                  ? '正在校验续传位置' : sendLabel[outgoing.phase]}
+                phase={outgoing.phase === 'complete' ? 'complete' : outgoing.phase === 'transferring' ? 'moving' : 'pending'}
+                detail={outgoing.phase === 'complete' ? `${selectedName || selectedAddress} 已保存文件` : progressDetail}
+                percent={outgoing.progress && !outgoing.progress.waiting
+                  ? progressPercent(outgoing.progress.sent, outgoing.progress.total) : undefined}
+              />
+              <FileDetails files={outgoing.files} retryId={outgoing.retryId} busy={sending}
+                onRetry={(id, index) => void send({ id, index })} />
+            </>
           )}
           {state.explorer && (
             <>
@@ -353,7 +448,8 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <NearbyScanStatus scanning={nearby.scanning} error={nearby.error} devices={devices}
             empty={!devices.length ? '让对方开启快传接收，或手动输入地址。' : ''}
             actionHint={selectedName ? `已选中 ${selectedName}` : '点击圆泡选择快传目标'}
-            transferPhase={outgoing?.phase === 'starting' ? undefined : outgoing?.phase}
+            transferPhase={outgoing?.phase === 'reconnecting' ? 'waiting'
+              : outgoing?.phase === 'starting' || outgoing?.phase === 'interrupted' ? undefined : outgoing?.phase}
             getAction={device => {
               const target = `${device.ip}:${device.quick_port}`
               return {
@@ -383,6 +479,9 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
 
       <div className="quick-actions">
         {sending && <Button onClick={() => void invoke('cancel_quick_send').catch(cause => setError(errorText(cause)))}>取消发送</Button>}
+        {outgoing?.retryId && <Button disabled={sending} onClick={() => {
+          if (outgoing.retryId) void send({ id: outgoing.retryId })
+        }}>继续传输</Button>}
         <Button type="primary" icon={<SendOutlined aria-hidden="true" />} loading={sending}
           disabled={!selection.length || !address.trim() || picking} onClick={() => void send()}>
           {selection.length > 1 ? `发送 ${selection.length} 项` : '发送文件'}
@@ -395,7 +494,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <h3 id="quick-receive-heading">快传接收</h3>
           <Switch aria-label="开启快传接收" checked={state.receiving} loading={changing} onChange={enabled => void setReceiving(enabled)} />
         </div>
-        <p className="hint">开关会在重启后恢复。收到文件时从系统托盘查看，每次接收都需确认。</p>
+        <p className="hint">开关会在重启后恢复。新请求从系统托盘确认，已确认的快传可继续传输。</p>
         {state.receiving && receiveAddresses.length > 0 && (
           <p className="hint">本机快传地址 {receiveAddresses.map(ip => `${ip}:${QUICK_PORT}`).join(' · ')}</p>
         )}
@@ -405,17 +504,24 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
             {incoming.file.batch.files} 个文件 · {incoming.file.batch.directories} 个文件夹
           </p>}
           {incoming.phase === 'receiving' && <TransferFeedback
-            receiving label="正在接收" phase="moving"
+            receiving label={incoming.file_progress?.phase === 'verifying' ? '正在校验续传位置' : '正在接收'} phase="moving"
             detail={`${fileSize(incoming.received)} / ${fileSize(incoming.file.bytes)}`}
             percent={progressPercent(incoming.received, incoming.file.bytes)}
           />}
-          {incoming.phase === 'complete' && <>
-            <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />
+          {(incoming.completed_files > 0 || incoming.failed_files > 0) && <p className="hint">
+            已保存 {incoming.completed_files} 个文件{incoming.failed_files > 0 ? ` · ${incoming.failed_files} 个待重试` : ''}
+          </p>}
+          {incoming.phase === 'receiving' && incoming.file_progress?.phase === 'transferring' && <p className="hint quick-current-file">
+            当前文件 {incoming.file_progress.name} · {fileSize(incoming.file_progress.done)} / {fileSize(incoming.file_progress.total)}
+          </p>}
+          {incoming.phase === 'interrupted' && <p className="hint" role="status">{incoming.detail || '等待发送方继续传输'}</p>}
+          {incoming.phase === 'complete' && <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />}
+          {incoming.can_reveal && incoming.phase !== 'receiving' &&
             <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />}
               onClick={() => void invoke('reveal_quick_file', { id: incoming.id }).catch(cause => setError(errorText(cause)))}>
               {incoming.file.batch ? '打开批次目录' : '在文件夹中显示'}
             </Button>
-          </>}
+          }
           {incoming.phase === 'declined' && <p className="hint" role="status">已拒绝接收</p>}
           {incoming.phase === 'failed' && <p className="action-error" role="alert">{incoming.detail ?? '接收失败'}</p>}
         </div>}

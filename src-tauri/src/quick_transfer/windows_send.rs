@@ -35,6 +35,7 @@ const POLL_INTERVAL: Duration = Duration::from_millis(100);
 pub(super) fn try_send(
     file: &File,
     stream: &TcpStream,
+    start: u64,
     total: u64,
     cancelled: &AtomicBool,
     report: &mut impl FnMut(u64) -> io::Result<()>,
@@ -52,7 +53,7 @@ pub(super) fn try_send(
     while sent < total {
         let bytes = (total - sent).min(u64::from(batch)) as u32;
         let started = Instant::now();
-        if !sender.send_chunk(sent, bytes)? {
+        if !sender.send_chunk(start + sent, bytes)? {
             // The stream can only be retried from the beginning before the first byte.
             if sent == 0 {
                 return Ok(false);
@@ -226,12 +227,13 @@ mod tests {
     }
 
     #[test]
-    fn native_send_preserves_file_bytes_across_batches() {
+    fn native_send_preserves_file_bytes_across_batches_from_a_resume_offset() {
         let (sender, mut receiver) = sockets();
         let mut file = tempfile::tempfile().unwrap();
+        let start = TRANSFER_BUFFER_SIZE + 13;
         let size = MIN_FILE_SIZE as usize + 17;
         let mut seed = 0xf896_352au32;
-        let source: Vec<_> = (0..size)
+        let source: Vec<_> = (0..start + size)
             .map(|_| {
                 seed ^= seed << 13;
                 seed ^= seed >> 17;
@@ -249,13 +251,13 @@ mod tests {
 
         let cancelled = AtomicBool::new(false);
         let mut progress = Vec::new();
-        let used_native = try_send(&file, &sender, size as u64, &cancelled, &mut |bytes| {
+        let used_native = try_send(&file, &sender, start as u64, size as u64, &cancelled, &mut |bytes| {
             progress.push(bytes);
             Ok(())
         })
         .unwrap();
         assert!(used_native);
-        assert_eq!(received.join().unwrap(), source);
+        assert_eq!(received.join().unwrap(), source[start..]);
         assert_eq!(progress.last(), Some(&(size as u64)));
         assert!(progress.windows(2).all(|pair| pair[0] < pair[1]));
     }

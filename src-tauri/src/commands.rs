@@ -189,6 +189,7 @@ async fn write_preferences(
             config.last_quick_destination.clone_from(&saved.last_quick_destination);
             config.quick_receiving = saved.quick_receiving;
             config.inbox_auto_copy = saved.inbox_auto_copy;
+            config.inbox_shortcut.clone_from(&saved.inbox_shortcut);
             config.inbox_pins.clone_from(&saved.inbox_pins);
             config.discovery_id = saved.discovery_id;
             config.paired_receivers.clone_from(&saved.paired_receivers);

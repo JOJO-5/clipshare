@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState, type KeyboardEvent } from 're
 import { invoke } from '@tauri-apps/api/core'
 import { listen } from '@tauri-apps/api/event'
 import {
-  CheckOutlined, CloseOutlined, CopyOutlined, FileOutlined, FolderOpenOutlined,
+  CheckOutlined, CloseOutlined, CopyOutlined, DeleteOutlined, FileOutlined, FolderOpenOutlined,
   LinkOutlined, PictureOutlined, PushpinFilled, PushpinOutlined, SearchOutlined,
   SnippetsOutlined,
 } from '@ant-design/icons'
@@ -160,6 +160,20 @@ export function ClipboardInbox() {
     setNotice(item.pinned ? '已取消置顶' : '已置顶')
   })
 
+  const deleteItem = (item: InboxItem) => run('delete', async () => {
+    const generation = opened.current
+    const index = visible.indexOf(item)
+    const neighbor = visible[index + 1] || visible[index - 1]
+    await invoke('delete_clipboard_inbox_item', { id: item.id, pinned: item.pinned })
+    if (generation !== opened.current) return
+    if (query === queryRef.current) {
+      setSelection(current => current && current !== itemKey(item) ? current : neighbor && itemKey(neighbor))
+    }
+    input.current?.focus()
+    await reload()
+    if (generation === opened.current) setNotice('已删除记录')
+  })
+
   const toggleAuto = () => run('auto', async () => {
     if (!snapshot) return
     const enabled = !snapshot.data.auto_copy
@@ -267,6 +281,10 @@ export function ClipboardInbox() {
             {selected?.kind === 'file' && <button type="button" disabled={Boolean(busy)}
               onClick={() => void run('file', () => invoke('reveal_clipboard_inbox_file', { id: selected.id }))}>
               <FolderOpenOutlined aria-hidden="true" />文件位置
+            </button>}
+            {selected && <button type="button" className="inbox-delete" disabled={Boolean(busy)}
+              title="从收件箱删除记录" onClick={() => void deleteItem(selected)}>
+              <DeleteOutlined aria-hidden="true" />删除
             </button>}
             <button className="inbox-primary" type="button" disabled={!selected || Boolean(busy)}
               onClick={() => { if (selected) void copy(selected) }}>
