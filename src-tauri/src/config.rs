@@ -43,6 +43,8 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_quick_target: Option<std::net::Ipv4Addr>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) last_quick_source: Option<std::net::Ipv4Addr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) discovery_id: Option<[u8; 16]>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) paired_receivers: Vec<PairedReceiver>,
@@ -169,6 +171,7 @@ impl Default for AppConfig {
             device_groups: Vec::new(),
             remote_discovery: None,
             last_quick_target: None,
+            last_quick_source: None,
             discovery_id: None,
             paired_receivers: Vec::new(),
             pairing_keys: Vec::new(),

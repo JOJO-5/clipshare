@@ -184,6 +184,7 @@ async fn write_preferences(
             config.device_groups.clone_from(&saved.device_groups);
             config.remote_discovery.clone_from(&saved.remote_discovery);
             config.last_quick_target = saved.last_quick_target;
+            config.last_quick_source = saved.last_quick_source;
             config.discovery_id = saved.discovery_id;
             config.paired_receivers.clone_from(&saved.paired_receivers);
             config.pairing_keys.clone_from(&saved.pairing_keys);

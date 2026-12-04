@@ -1,7 +1,7 @@
 use std::{
     fs::{self, File},
     io::{self, Read, Write},
-    net::{Shutdown, TcpListener, TcpStream, ToSocketAddrs},
+    net::{IpAddr, Ipv4Addr, Shutdown, TcpListener, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -15,13 +15,18 @@ use serde::{Deserialize, Serialize};
 use tauri::{command, ipc::Channel, AppHandle, Emitter, Manager, State};
 use tauri_plugin_shell::ShellExt;
 
-use crate::config::SendTarget;
+use crate::config::{AppConfig, SendTarget};
+
+#[cfg(windows)]
+mod windows_send;
 
 pub(crate) const PORT: u16 = 9528;
 const MAGIC: &[u8; 4] = b"CSQ1";
 const MAX_OFFER: usize = 4096;
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(45);
 const IO_TIMEOUT: Duration = Duration::from_secs(20);
+const TRANSFER_BUFFER_SIZE: usize = 128 * 1024;
+const PROGRESS_INTERVAL: Duration = Duration::from_millis(150);
 const ACCEPTED: u8 = 1;
 const COMPLETE: u8 = 2;
 
@@ -243,7 +248,9 @@ pub(crate) async fn send_quick_file(
             Err("已取消发送。".into())
         } else {
             if result.is_ok() {
-                remember_quick_target(&target);
+                if let Ok(ip) = target.ip.parse() {
+                    remember_quick_peer(ip, |config| &mut config.last_quick_target);
+                }
             }
             let mut log = match &result {
                 Ok(offer) => crate::logger::LogEntry::send("file", &format!("快传 · {}", offer.name), offer.bytes),
@@ -258,16 +265,17 @@ pub(crate) async fn send_quick_file(
     .map_err(|cause| cause.to_string())?
 }
 
-fn remember_quick_target(target: &SendTarget) {
-    use crate::config::AppConfig;
-
-    let Ok(ip) = target.ip.parse::<std::net::Ipv4Addr>() else { return };
-    if ip.is_private() && AppConfig::load().last_quick_target != Some(ip) {
+fn remember_quick_peer(
+    peer: IpAddr,
+    field: impl Fn(&mut AppConfig) -> &mut Option<Ipv4Addr>,
+) {
+    let IpAddr::V4(ip) = peer else { return };
+    if ip.is_private() && *field(&mut AppConfig::load()) != Some(ip) {
         if let Err(error) = AppConfig::update(|config| {
-            config.last_quick_target = Some(ip);
+            *field(config) = Some(ip);
             Ok(())
         }) {
-            log::debug!("Could not remember the quick transfer destination: {error}");
+            log::debug!("Could not remember the quick transfer peer: {error}");
         }
     }
 }
@@ -280,7 +288,7 @@ fn listen(
 ) {
     while !stop.load(Ordering::Acquire) {
         match socket.accept() {
-            Ok((stream, peer)) => {
+            Ok((mut stream, peer)) => {
                 if receiver.claimed.swap(true, Ordering::AcqRel) {
                     continue;
                 }
@@ -288,8 +296,13 @@ fn listen(
                 let app = app.clone();
                 let stopped = Arc::clone(&stop);
                 thread::spawn(move || {
-                    receive_file(stream, peer.ip().to_string(), &receiver, &stopped, &app);
+                    let received = receive_file(&mut stream, peer.ip().to_string(), &receiver, &stopped, &app);
                     receiver.claimed.store(false, Ordering::Release);
+                    if let Some(entry) = received {
+                        let _ = stream.write_all(&[COMPLETE]);
+                        remember_quick_peer(peer.ip(), |config| &mut config.last_quick_source);
+                        record(&app, entry, "clipboard-received");
+                    }
                 });
             }
             Err(cause) if cause.kind() == io::ErrorKind::WouldBlock => {
@@ -304,24 +317,20 @@ fn listen(
 }
 
 fn receive_file(
-    mut stream: TcpStream,
+    stream: &mut TcpStream,
     peer: String,
     receiver: &ReceiverState,
     stopped: &AtomicBool,
     app: &AppHandle,
-) {
-    if configure(&stream).is_err() {
-        return;
-    }
-    let Ok(file) = read_offer(&mut stream) else {
-        return;
-    };
+) -> Option<crate::logger::LogEntry> {
+    configure(stream).ok()?;
+    let file = read_offer(stream).ok()?;
     let id = receiver.next_id.fetch_add(1, Ordering::Relaxed) + 1;
     let (decide, decision) = mpsc::sync_channel(1);
     {
         let mut incoming = receiver.incoming.lock().unwrap();
         if stopped.load(Ordering::Acquire) {
-            return;
+            return None;
         }
         *incoming = Some(Incoming {
             view: IncomingTransfer {
@@ -337,11 +346,11 @@ fn receive_file(
     }
     changed(app);
 
-    let outcome = match wait_for_decision(&stream, &decision) {
-        Ok(true) => receive_approved(&mut stream, &file, receiver, app),
+    let outcome = match wait_for_decision(stream, &decision) {
+        Ok(true) => receive_approved(stream, &file, receiver, app).map(Some),
         Ok(false) => {
             let _ = stream.write_all(&[0]);
-            Ok(ReceivePhase::Declined)
+            Ok(None)
         }
         Err(cause) => {
             let _ = stream.write_all(&[0]);
@@ -350,15 +359,28 @@ fn receive_file(
     };
     if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
         request.decision = None;
-        match outcome {
-            Ok(phase) => request.view.phase = phase,
+        match &outcome {
+            Ok(Some(saved)) => {
+                request.view.phase = ReceivePhase::Complete;
+                if let Some(name) = saved.file_name().and_then(|item| item.to_str()) {
+                    request.view.file.name = name.to_owned();
+                }
+            }
+            Ok(None) => request.view.phase = ReceivePhase::Declined,
             Err(detail) => {
                 request.view.phase = ReceivePhase::Failed;
-                request.view.detail = Some(detail);
+                request.view.detail = Some(detail.clone());
             }
         }
     }
     changed(app);
+    let saved = outcome.ok().flatten()?;
+    let mut entry = crate::logger::LogEntry::recv(
+        "file", &format!("快传 · {}", saved.file_name().unwrap_or_default().to_string_lossy()), file.bytes,
+    );
+    entry.source = stream.peer_addr().ok().map(|address| address.ip());
+    entry.set_received_file(saved);
+    Some(entry)
 }
 
 fn wait_for_decision(stream: &TcpStream, decision: &mpsc::Receiver<bool>) -> Result<bool, String> {
@@ -393,31 +415,18 @@ fn receive_approved(
     file: &Offer,
     receiver: &ReceiverState,
     app: &AppHandle,
-) -> Result<ReceivePhase, String> {
+) -> Result<PathBuf, String> {
     if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
         request.view.phase = ReceivePhase::Receiving;
     }
     changed(app);
-    let saved = receive_payload(stream, file, &download_folder(), |received| {
+    receive_payload(stream, file, &download_folder(), |received| {
         if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
             request.view.received = received;
         }
         changed(app);
         Ok(())
-    })?;
-    if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
-        if let Some(name) = saved.file_name().and_then(|item| item.to_str()) {
-            request.view.file.name = name.to_owned();
-        }
-    }
-    let _ = stream.write_all(&[COMPLETE]);
-    let mut entry = crate::logger::LogEntry::recv(
-        "file", &format!("快传 · {}", saved.file_name().unwrap_or_default().to_string_lossy()), file.bytes,
-    );
-    entry.source = stream.peer_addr().ok().map(|address| address.ip());
-    entry.set_received_file(saved);
-    record(app, entry, "clipboard-received");
-    Ok(ReceivePhase::Complete)
+    })
 }
 
 fn record(app: &AppHandle, entry: crate::logger::LogEntry, event: &str) {
@@ -503,7 +512,7 @@ fn send_file(
     }
 
     report(0, false);
-    copy_exact_bytes(&mut file, &mut stream, offer.bytes, |sent| {
+    send_payload(&mut file, &mut stream, offer.bytes, cancelled, |sent| {
         report(sent, false);
         Ok(())
     })
@@ -518,6 +527,23 @@ fn send_file(
         return Err("对方未确认文件保存成功。".into());
     }
     Ok(offer)
+}
+
+fn send_payload(
+    file: &mut File,
+    stream: &mut TcpStream,
+    total: u64,
+    cancelled: &AtomicBool,
+    mut report: impl FnMut(u64) -> io::Result<()>,
+) -> io::Result<()> {
+    if cancelled.load(Ordering::Acquire) {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    #[cfg(windows)]
+    if windows_send::try_send(file, stream, total, cancelled, &mut report)? {
+        return Ok(());
+    }
+    copy_exact_bytes(file, stream, total, report)
 }
 
 fn connect(target: &SendTarget) -> Result<TcpStream, String> {
@@ -636,7 +662,7 @@ fn copy_exact_bytes(
     total: u64,
     mut report: impl FnMut(u64) -> io::Result<()>,
 ) -> io::Result<()> {
-    let mut buffer = [0; 64 * 1024];
+    let mut buffer = vec![0; total.min(TRANSFER_BUFFER_SIZE as u64) as usize];
     let mut copied = 0;
     let mut updated = Instant::now();
     while copied < total {
@@ -644,7 +670,7 @@ fn copy_exact_bytes(
         reader.read_exact(&mut buffer[..wanted])?;
         writer.write_all(&buffer[..wanted])?;
         copied += wanted as u64;
-        if updated.elapsed() >= Duration::from_millis(150) {
+        if copied < total && updated.elapsed() >= PROGRESS_INTERVAL {
             report(copied)?;
             updated = Instant::now();
         }
@@ -655,6 +681,10 @@ fn copy_exact_bytes(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        cell::RefCell,
+        io::{Seek, SeekFrom},
+    };
 
     #[test]
     fn streams_more_than_the_clipboard_limit_with_a_fixed_buffer() {
@@ -674,7 +704,18 @@ mod tests {
         let destination = tempfile::tempdir().unwrap();
         let path = source.path().join("large.bin");
         let size = crate::network::MAX_MESSAGE_SIZE as u64 + 31;
-        File::create(&path).unwrap().set_len(size).unwrap();
+        let markers = [
+            (0, b"start".as_slice()),
+            (1024 * 1024 - 2, b"boundary".as_slice()),
+            (size - 5, b"end!!".as_slice()),
+        ];
+        let mut file = File::create(&path).unwrap();
+        file.set_len(size).unwrap();
+        for (offset, marker) in markers {
+            file.seek(SeekFrom::Start(offset)).unwrap();
+            file.write_all(marker).unwrap();
+        }
+        drop(file);
 
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let address = listener.local_addr().unwrap();
@@ -697,8 +738,26 @@ mod tests {
             ip: address.ip().to_string(),
             port: address.port(),
         };
-        send_file(&path, &target, &outgoing, &cancelled, |_| {}).unwrap();
-        assert_eq!(fs::metadata(receiver.join().unwrap()).unwrap().len(), size);
+        let transferred = RefCell::new(Vec::new());
+        send_file(&path, &target, &outgoing, &cancelled, |point| {
+            if !point.waiting {
+                transferred.borrow_mut().push(point.sent);
+            }
+        })
+        .unwrap();
+        let transferred = transferred.into_inner();
+        assert_eq!(transferred.first(), Some(&0));
+        assert_eq!(transferred.last(), Some(&size));
+        assert!(transferred.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let mut saved = File::open(receiver.join().unwrap()).unwrap();
+        assert_eq!(saved.metadata().unwrap().len(), size);
+        for (offset, marker) in markers {
+            let mut actual = vec![0; marker.len()];
+            saved.seek(SeekFrom::Start(offset)).unwrap();
+            saved.read_exact(&mut actual).unwrap();
+            assert_eq!(actual, marker);
+        }
     }
 
     #[test]

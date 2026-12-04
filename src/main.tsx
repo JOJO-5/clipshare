@@ -1,11 +1,10 @@
-import React, { useLayoutEffect, useState, useSyncExternalStore } from 'react'
+import React, { useLayoutEffect, useState } from 'react'
 import ReactDOM from 'react-dom/client'
 import { ConfigProvider, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import App from './App'
 import './index.css'
 
-const motionPreference = window.matchMedia('(prefers-reduced-motion: reduce)')
 const colorModeKey = 'clipshare.color-mode'
 type ColorMode = 'dark' | 'light'
 
@@ -17,17 +16,7 @@ function readColorMode(): ColorMode {
   }
 }
 
-function subscribeToMotion(change: () => void) {
-  motionPreference.addEventListener('change', change)
-  return () => motionPreference.removeEventListener('change', change)
-}
-
-function motionAllowed() {
-  return !motionPreference.matches
-}
-
 function Root() {
-  const motion = useSyncExternalStore(subscribeToMotion, motionAllowed)
   const [mode, setMode] = useState(readColorMode)
   const light = mode === 'light'
 
@@ -44,7 +33,6 @@ function Root() {
     <ConfigProvider locale={zhCN} button={{ autoInsertSpace: false }} theme={{
       algorithm: light ? theme.defaultAlgorithm : theme.darkAlgorithm,
       token: {
-        motion,
         colorPrimary: light ? '#5141bd' : '#6c56cb',
         colorText: light ? '#142c40' : '#e4edf7',
         colorTextPlaceholder: light ? '#557086' : '#8a9eb4',

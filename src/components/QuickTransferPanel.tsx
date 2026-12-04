@@ -1,16 +1,45 @@
 import { useEffect, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { Button, Input, Modal, Progress, Switch } from 'antd'
-import { FolderOpenOutlined, InboxOutlined, SearchOutlined, SendOutlined } from '@ant-design/icons'
-import { errorText, parseAddress } from '../connection'
+import { Button, Input, Modal, Switch } from 'antd'
+import {
+  CheckOutlined, ClockCircleOutlined, FolderOpenOutlined, InboxOutlined, SearchOutlined, SendOutlined,
+} from '@ant-design/icons'
+import { displayAddress, errorText, parseAddress } from '../connection'
 import { useNearby } from '../nearby'
-import { NearbyScanStatus } from './NearbyScanStatus'
+import { NearbyScanStatus, type RadarTransferPhase } from './NearbyScanStatus'
 import { NearbyDeviceCard, NearbyDeviceList } from './NearbyDeviceCard'
 import { RemoteDiscovery } from './RemoteDiscovery'
 import { fileSize, progressPercent, QUICK_PORT, type QuickProgress, type useQuickTransfer } from '../quickTransfer'
 
 type Transfer = ReturnType<typeof useQuickTransfer>
+type OutgoingTransfer = { phase: 'starting' | RadarTransferPhase; progress?: QuickProgress }
+
+function TransferFeedback({ label, detail, phase, percent, receiving }: {
+  label: string
+  detail?: string
+  phase: 'pending' | 'moving' | 'complete'
+  percent?: number
+  receiving?: boolean
+}) {
+  const Icon = phase === 'complete' ? CheckOutlined : phase === 'pending' ? ClockCircleOutlined
+    : receiving ? InboxOutlined : SendOutlined
+  return (
+    <div className="quick-feedback" data-phase={phase}>
+      <span className="quick-feedback-icon" aria-hidden="true"><Icon /></span>
+      <div className="quick-feedback-body">
+        <strong role="status">{label}</strong>
+        {detail && <span className="quick-feedback-detail">{detail}</span>}
+        {percent !== undefined && (
+          <div className="quick-feedback-track" role="progressbar" aria-label={label}
+            aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+            <span className="quick-feedback-fill" style={{ width: `${percent}%` }} />
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}
 
 export function QuickTransferRequest({ incoming }: { incoming: Transfer['state']['incoming'] }) {
   const [error, setError] = useState('')
@@ -58,14 +87,17 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   const [path, setPath] = useState('')
   const [address, setAddress] = useState('')
   const [dragging, setDragging] = useState(false)
-  const [sending, setSending] = useState(false)
   const [changing, setChanging] = useState(false)
   const [receiveAddresses, setReceiveAddresses] = useState<string[]>([])
-  const [progress, setProgress] = useState<QuickProgress>()
-  const [notice, setNotice] = useState('')
+  const [outgoing, setOutgoing] = useState<OutgoingTransfer>()
   const [error, setError] = useState('')
   const { scan } = nearby
   const devices = nearby.devices.filter(device => device.quick_port)
+  const target = parseAddress(address, QUICK_PORT)
+  const selectedAddress = target && displayAddress(target)
+  const selectedDevice = devices.find(device => `${device.ip}:${device.quick_port}` === selectedAddress)
+  const selectedName = selectedDevice && (selectedDevice.name.trim() || 'ClipShare')
+  const sending = outgoing !== undefined && outgoing.phase !== 'complete'
 
   useEffect(() => {
     if (!active) return
@@ -89,7 +121,7 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
       if (disposed) return
       setDragging(payload.type === 'enter' || payload.type === 'over')
       if (payload.type !== 'drop' || !payload.paths.length) return
-      setNotice('')
+      setOutgoing(undefined)
       if (payload.paths.length === 1) {
         setError('')
         setPath(payload.paths[0])
@@ -107,26 +139,35 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   }, [active, sending])
 
   const send = async () => {
-    const target = parseAddress(address, QUICK_PORT)
     if (!path.trim() || sending) return
     if (!target) {
       setError('请选择附近设备，或输入有效的快传地址。')
       return
     }
-    setSending(true)
-    setNotice('')
+    setOutgoing({ phase: 'starting' })
     setError('')
-    setProgress(undefined)
+    let listening = true
     try {
-      const channel = new Channel<QuickProgress>(setProgress)
+      const channel = new Channel<QuickProgress>(progress => {
+        if (!listening) return
+        const phase = progress.waiting ? 'waiting' : progress.sent === progress.total ? 'saving' : 'transferring'
+        setOutgoing({ phase, progress })
+      })
       await invoke('send_quick_file', { path: path.trim(), target, progress: channel })
-      setNotice('对方已确认文件保存成功。')
+      setOutgoing({ phase: 'complete' })
     } catch (cause) {
-      setProgress(undefined)
+      setOutgoing(undefined)
       setError(errorText(cause))
     } finally {
-      setSending(false)
+      listening = false
     }
+  }
+
+  const selectAddress = (value: string) => {
+    if (value === address) return
+    setAddress(value)
+    setOutgoing(undefined)
+    setError('')
   }
 
   const setReceiving = async (enabled: boolean) => {
@@ -145,6 +186,13 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
   const openFolder = () => { void invoke('open_quick_folder').catch(cause => setError(errorText(cause))) }
   const incoming = state.incoming
   const filename = path.split(/[\\/]/).pop()
+  const sendLabel = {
+    starting: '正在连接目标设备',
+    waiting: '等待对方确认',
+    transferring: '正在发送',
+    saving: '等待对方保存',
+    complete: '发送成功',
+  }
 
   return (
     <section className="quick-panel" aria-label="文件快传">
@@ -165,7 +213,23 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           </div>
           <label htmlFor="quick-path">文件路径</label>
           <Input id="quick-path" value={path} placeholder="也可以粘贴完整文件路径"
-            disabled={sending} spellCheck={false} autoComplete="off" onChange={event => setPath(event.target.value)} />
+            readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => {
+              setPath(event.target.value)
+              setOutgoing(undefined)
+              setError('')
+            }} />
+          {outgoing && (
+            <TransferFeedback
+              label={sendLabel[outgoing.phase]}
+              phase={outgoing.phase === 'complete' ? 'complete' : outgoing.phase === 'transferring' ? 'moving' : 'pending'}
+              detail={outgoing.phase === 'complete' ? `${selectedName || selectedAddress} 已保存文件`
+                : outgoing.progress && !outgoing.progress.waiting
+                  ? `${fileSize(outgoing.progress.sent)} / ${fileSize(outgoing.progress.total)}`
+                  : selectedName || selectedAddress || undefined}
+              percent={outgoing.progress && !outgoing.progress.waiting
+                ? progressPercent(outgoing.progress.sent, outgoing.progress.total) : undefined}
+            />
+          )}
         </section>
 
         <section className="quick-card" aria-labelledby="quick-dest-heading">
@@ -177,26 +241,27 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
           <RemoteDiscovery nearby={nearby} disabled={sending} />
           <NearbyScanStatus scanning={nearby.scanning} error={nearby.error} devices={devices}
             empty={!devices.length ? '让对方开启快传接收，或手动输入地址。' : ''}
-            actionHint="点击圆泡选择快传目标"
+            actionHint={selectedName ? `已选中 ${selectedName}` : '点击圆泡选择快传目标'}
+            transferPhase={outgoing?.phase === 'starting' ? undefined : outgoing?.phase}
             getAction={device => {
               const target = `${device.ip}:${device.quick_port}`
               return {
                 label: `选择 ${device.name.trim() || 'ClipShare'}`,
-                selected: address === target,
+                selected: selectedAddress === target,
                 disabled: sending,
-                onActivate: () => setAddress(target),
+                onActivate: () => selectAddress(target),
               }
             }} />
           <NearbyDeviceList count={devices.length}>
             {devices.map(device => {
               const target = device.ip + ':' + device.quick_port
               return <NearbyDeviceCard key={target} name={device.name.trim() || 'ClipShare'} address={target}
-                selected={address === target} disabled={sending} onChoose={() => setAddress(target)} />
+                selected={selectedAddress === target} disabled={sending} onChoose={() => selectAddress(target)} />
             })}
           </NearbyDeviceList>
           <label htmlFor="quick-address">快传地址</label>
           <Input id="quick-address" value={address} placeholder="例如 192.168.1.42:9528"
-            disabled={sending} spellCheck={false} autoComplete="off" onChange={event => setAddress(event.target.value)} />
+            readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => selectAddress(event.target.value)} />
         </section>
       </div>
 
@@ -205,13 +270,6 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
         <Button type="primary" icon={<SendOutlined aria-hidden="true" />} loading={sending}
           disabled={!path.trim() || !address.trim()} onClick={() => void send()}>发送文件</Button>
       </div>
-      {progress && <>
-        <p className="hint" role="status">
-          {progress.waiting ? '等待对方确认…' : `已发送 ${fileSize(progress.sent)} / ${fileSize(progress.total)}`}
-        </p>
-        {!progress.waiting && <Progress size="small" percent={progressPercent(progress.sent, progress.total)} />}
-      </>}
-      {notice && <p className="hint" role="status">{notice}</p>}
       {error && <p className="action-error" role="alert">{error}</p>}
 
       <section className="quick-card quick-receiving" aria-labelledby="quick-receive-heading">
@@ -223,15 +281,16 @@ export function QuickTransferPanel({ transfer, active }: { transfer: Transfer; a
         {state.receiving && receiveAddresses.length > 0 && (
           <p className="hint">本机快传地址 {receiveAddresses.map(ip => `${ip}:${QUICK_PORT}`).join(' · ')}</p>
         )}
-        {incoming && incoming.phase !== 'waiting' && <div className="quick-receipt" role="status">
+        {incoming && incoming.phase !== 'waiting' && <div className="quick-receipt">
           <strong className="quick-filename">{incoming.file.name}</strong>
-          {incoming.phase === 'receiving' && <>
-            <p className="hint">正在接收 · {fileSize(incoming.received)} / {fileSize(incoming.file.bytes)}</p>
-            <Progress size="small" percent={progressPercent(incoming.received, incoming.file.bytes)} />
-          </>}
-          {incoming.phase === 'complete' && <p className="hint">已保存到接收目录</p>}
-          {incoming.phase === 'declined' && <p className="hint">已拒绝接收</p>}
-          {incoming.phase === 'failed' && <p className="action-error">{incoming.detail ?? '接收失败'}</p>}
+          {incoming.phase === 'receiving' && <TransferFeedback
+            receiving label="正在接收" phase="moving"
+            detail={`${fileSize(incoming.received)} / ${fileSize(incoming.file.bytes)}`}
+            percent={progressPercent(incoming.received, incoming.file.bytes)}
+          />}
+          {incoming.phase === 'complete' && <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />}
+          {incoming.phase === 'declined' && <p className="hint" role="status">已拒绝接收</p>}
+          {incoming.phase === 'failed' && <p className="action-error" role="alert">{incoming.detail ?? '接收失败'}</p>}
         </div>}
       </section>
     </section>

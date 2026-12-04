@@ -1,4 +1,5 @@
 import { CheckOutlined } from '@ant-design/icons'
+import type { CSSProperties } from 'react'
 import type { NearbyDevice } from '../nearby'
 
 const radarPoints = [
@@ -15,15 +16,24 @@ type BubbleAction = {
   onActivate: (button: HTMLButtonElement) => void
 }
 
-export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, getAction }: {
+export type RadarTransferPhase = 'waiting' | 'transferring' | 'saving' | 'complete'
+
+export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, getAction, transferPhase }: {
   scanning: boolean
   error: string
   devices: NearbyDevice[]
   empty: string
   actionHint: string
   getAction: (device: NearbyDevice) => BubbleAction
+  transferPhase?: RadarTransferPhase
 }) {
   const count = devices.length
+  const bubbles = devices.slice(0, VISIBLE_RADAR_DEVICES).map(device => ({ device, action: getAction(device) }))
+  const destination = transferPhase ? radarPoints[bubbles.findIndex(({ action }) => action.selected)] : undefined
+  const link = destination && {
+    '--radar-link-length': `${Math.hypot(destination[0] - 50, destination[1] - 50)}%`,
+    '--radar-link-angle': `${Math.atan2(destination[1] - 50, destination[0] - 50)}rad`,
+  } as CSSProperties | undefined
   const showDiscovery = scanning || count > 0
   const state = scanning ? 'scanning' : count > 0 ? 'found' : error ? 'error' : 'empty'
   const statusDetail = count === 0 ? '本地网络与已知网段'
@@ -35,19 +45,21 @@ export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, 
           <div className="nearby-radar-plane">
             <span className="nearby-radar-sweep" aria-hidden="true" />
             <span className="nearby-radar-wave" aria-hidden="true" />
+            {link && <span className="nearby-radar-link" data-phase={transferPhase} style={link} aria-hidden="true" />}
             <span className="nearby-radar-center" aria-hidden="true">本机</span>
-            {devices.slice(0, VISIBLE_RADAR_DEVICES).map((device, index) => {
-              const action = getAction(device)
+            {bubbles.map(({ device, action }, index) => {
               const name = device.name.trim() || 'ClipShare'
               return (
                 <button key={device.ip} type="button" className="nearby-radar-point"
                   aria-label={action.label} aria-pressed={action.selected} title={action.label}
+                  data-transfer={action.selected ? transferPhase : undefined}
                   disabled={action.disabled}
                   style={{ left: `${radarPoints[index][0]}%`, top: `${radarPoints[index][1]}%` }}
                   onClick={event => action.onActivate(event.currentTarget)}>
                   <span className="nearby-radar-monitor" aria-hidden="true" />
                   <span className="nearby-radar-name">{name}</span>
                   {action.paired && <span className="nearby-radar-paired" aria-hidden="true"><CheckOutlined /></span>}
+                  {action.selected && <span className="nearby-radar-selected" aria-hidden="true"><CheckOutlined /></span>}
                 </button>
               )
             })}

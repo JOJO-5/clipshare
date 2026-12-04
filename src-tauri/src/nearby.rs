@@ -246,6 +246,7 @@ fn known_private_addresses(config: &AppConfig) -> impl Iterator<Item = Ipv4Addr>
         .chain(std::iter::once(config.target_ip.as_str()))
         .filter_map(|ip| ip.parse::<Ipv4Addr>().ok())
         .chain(config.last_quick_target)
+        .chain(config.last_quick_source)
         .filter(Ipv4Addr::is_private)
 }
 
@@ -479,6 +480,28 @@ mod tests {
         assert_eq!(scopes, [route]);
         assert!(RemoteRange::new(Ipv4Addr::UNSPECIFIED, 0).is_none());
         assert!(RemoteRange::new(Ipv4Addr::new(192, 168, 0, 0), 16).is_none());
+    }
+
+    #[test]
+    fn discovery_uses_the_last_incoming_quick_transfer_without_an_explicit_route() {
+        let source = Ipv4Addr::new(192, 168, 60, 51);
+        let target = Ipv4Addr::new(192, 168, 9, 163);
+        let config = AppConfig {
+            last_quick_source: Some(source),
+            last_quick_target: Some(target),
+            ..AppConfig::default()
+        };
+        let saved: AppConfig = serde_json::from_value(serde_json::to_value(config).unwrap()).unwrap();
+        let interface = Ifv4Addr {
+            ip: Ipv4Addr::new(192, 168, 9, 42),
+            netmask: Ipv4Addr::new(255, 255, 255, 0),
+            prefixlen: 24,
+            broadcast: Some(Ipv4Addr::new(192, 168, 9, 255)),
+        };
+
+        let addresses: HashSet<_> = known_private_addresses(&saved).collect();
+        assert_eq!(addresses, HashSet::from([source, target]));
+        assert_eq!(remote_ranges(&saved, [], &[interface]), [RemoteRange::new(source, 24).unwrap()]);
     }
 
     #[test]
