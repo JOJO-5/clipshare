@@ -20,6 +20,7 @@ type IncomingTransfer = {
   completed_files: number
   failed_files: number
   can_reveal: boolean
+  unread: boolean
 }
 
 type Snapshot = {

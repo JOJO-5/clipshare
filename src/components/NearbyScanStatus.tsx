@@ -18,7 +18,7 @@ type BubbleAction = {
 
 export type RadarTransferPhase = 'waiting' | 'transferring' | 'saving' | 'complete'
 
-export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, getAction, transferPhase }: {
+export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, getAction, transferPhase, keepSelectedVisible }: {
   scanning: boolean
   error: string
   devices: NearbyDevice[]
@@ -26,9 +26,15 @@ export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, 
   actionHint: string
   getAction: (device: NearbyDevice) => BubbleAction
   transferPhase?: RadarTransferPhase
+  keepSelectedVisible?: boolean
 }) {
   const count = devices.length
   const bubbles = devices.slice(0, VISIBLE_RADAR_DEVICES).map(device => ({ device, action: getAction(device) }))
+  if (keepSelectedVisible && !bubbles.some(({ action }) => action.selected)) {
+    const selected = devices.slice(VISIBLE_RADAR_DEVICES).map(device => ({ device, action: getAction(device) }))
+      .find(({ action }) => action.selected)
+    if (selected) bubbles[VISIBLE_RADAR_DEVICES - 1] = selected
+  }
   const destination = transferPhase ? radarPoints[bubbles.findIndex(({ action }) => action.selected)] : undefined
   const link = destination && {
     '--radar-link-length': `${Math.hypot(destination[0] - 50, destination[1] - 50)}%`,
@@ -45,7 +51,7 @@ export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, 
           <div className="nearby-radar-plane">
             <span className="nearby-radar-sweep" aria-hidden="true" />
             <span className="nearby-radar-wave" aria-hidden="true" />
-            {link && <span className="nearby-radar-link" data-phase={transferPhase} style={link} aria-hidden="true" />}
+            {link && <span key={transferPhase} className="nearby-radar-link" data-phase={transferPhase} style={link} aria-hidden="true" />}
             <span className="nearby-radar-center" aria-hidden="true">本机</span>
             {bubbles.map(({ device, action }, index) => {
               const name = device.name.trim() || 'ClipShare'

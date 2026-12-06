@@ -25,6 +25,8 @@ pub(super) struct ReceiveHistory {
     latest_id: u64,
     auto_copy: bool,
     pins: Vec<InboxPin>,
+    deleted_inbox_item: Option<inbox::DeletedInboxItem>,
+    inbox_deletion_token: u64,
 }
 
 impl Default for ReceiveHistory {
@@ -35,6 +37,8 @@ impl Default for ReceiveHistory {
             latest_id: 0,
             auto_copy: true,
             pins: Vec::new(),
+            deleted_inbox_item: None,
+            inbox_deletion_token: 0,
         }
     }
 }
@@ -83,6 +87,7 @@ impl ReceiveHistory {
     pub(super) fn clear(&mut self) {
         self.items.clear();
         self.bytes = 0;
+        self.deleted_inbox_item = None;
     }
 }
 
@@ -156,8 +161,8 @@ impl IncomingClipboard {
                 let directory = dirs::download_dir()
                     .unwrap_or_else(|| AppConfig::config_dir().join("downloads"))
                     .join("ClipShare");
-                let (name, bytes) = decode_file(&data)?;
-                let path = save_file(&directory, &name, &bytes)?;
+                let (name, bytes) = decode_file_parts(&data)?;
+                let path = save_file(&directory, name, bytes)?;
                 cleanup_received_files(&directory, &path);
                 ClipboardContent::Files(vec![path.to_string_lossy().into_owned()])
             }

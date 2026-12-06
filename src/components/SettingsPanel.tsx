@@ -7,11 +7,21 @@ import { InboxSettings } from './InboxSettings'
 const savedFields = [
   'wechat_session_filter', 'wechat_preview_limit', 'wechat_show_content', 'minimize_to_tray', 'autostart',
 ] as const
+const bytesPerMb = 1024 * 1024
+const defaultClipboardLimitMb = 100
+const maxClipboardLimitMb = Math.floor(0xffffffff / bytesPerMb)
+type SettingsValues = Partial<Omit<Config, 'max_file_size'>> & { clipboard_limit_mb: number }
 
-export function SettingsPanel({ config, onChange }: { config: Config; onChange: (config: Config) => void }) {
-  const [form] = Form.useForm<Config>()
+export function SettingsPanel({ config, onChange, dirty, onDirtyChange, onOpenQuickTransfer }: {
+  config: Config
+  onChange: (config: Config) => void
+  dirty: boolean
+  onDirtyChange: (dirty: boolean) => void
+  onOpenQuickTransfer: () => void
+}) {
+  const [form] = Form.useForm<SettingsValues>()
+  const clipboardLimitMb = Form.useWatch('clipboard_limit_mb', form)
   const [busy, setBusy] = useState(false)
-  const [dirty, setDirty] = useState(false)
   const [notice, setNotice] = useState('')
   const [error, setError] = useState('')
 
@@ -31,15 +41,17 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
     }
   }
 
-  const save = async (values: Partial<Config>) => {
+  const save = async ({ clipboard_limit_mb, ...values }: SettingsValues) => {
     setBusy(true)
     setNotice('')
     setError('')
     try {
-      const updated = await invoke<Config>('save_preferences', { config: { ...config, ...values } })
-      form.setFieldsValue(updated)
+      const updated = await invoke<Config>('save_preferences', {
+        config: { ...config, ...values, max_file_size: clipboard_limit_mb * bytesPerMb },
+      })
+      form.setFieldsValue({ ...updated, clipboard_limit_mb: updated.max_file_size / bytesPerMb })
       onChange(updated)
-      setDirty(false)
+      onDirtyChange(false)
       setNotice('设置已保存')
     } catch (cause) {
       setError('保存失败。' + errorText(cause))
@@ -53,12 +65,14 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
       className="settings-panel"
       form={form}
       layout="vertical"
-      initialValues={config}
+      initialValues={{ ...config, clipboard_limit_mb: config.max_file_size / bytesPerMb }}
       disabled={busy}
+      scrollToFirstError={{ block: 'center' }}
       onFinish={values => void save(values)}
-      onValuesChange={(changed: Partial<Config>, values: Config) => {
+      onValuesChange={(changed: Partial<SettingsValues>, values: SettingsValues) => {
         if (!('wechat_enabled' in changed)) {
-          setDirty(savedFields.some(field => values[field] !== config[field]))
+          onDirtyChange(savedFields.some(field => values[field] !== config[field])
+            || values.clipboard_limit_mb !== config.max_file_size / bytesPerMb)
         }
         setNotice('')
         setError('')
@@ -68,9 +82,11 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
         <InboxSettings />
         <section aria-labelledby="wechat-settings">
           <h2 id="wechat-settings">微信消息</h2>
-          <Form.Item name="wechat_enabled" label="监听本机微信" valuePropName="checked" extra="在运行微信的设备上开启，切换立即生效。">
+          <Form.Item name="wechat_enabled" label={<>监听本机微信 <span className="settings-effect">立即生效</span></>}
+            valuePropName="checked" extra="在运行微信的设备上开启。">
             <Switch onChange={enabled => void toggleMonitor(enabled)} />
           </Form.Item>
+          <p className="settings-effect">以下选项保存后生效</p>
           <Form.Item
             name="wechat_session_filter"
             label="监听指定个人或群"
@@ -90,14 +106,26 @@ export function SettingsPanel({ config, onChange }: { config: Config; onChange: 
           </Form.Item>
         </section>
         <section aria-labelledby="app-settings">
-          <h2 id="app-settings">应用行为</h2>
+          <h2 id="app-settings">应用行为 <span className="settings-effect">保存后生效</span></h2>
           <Form.Item name="minimize_to_tray" label="关闭或最小化时隐藏到托盘" valuePropName="checked">
             <Switch />
           </Form.Item>
           <Form.Item name="autostart" label="登录 Windows 后自动启动到托盘" valuePropName="checked">
             <Switch />
           </Form.Item>
-          <p className="hint">单条传输上限为 100 MB。</p>
+          <Form.Item name="clipboard_limit_mb" label="剪贴板同步上限（MB）"
+            rules={[{ required: true, type: 'integer', min: 1, max: maxClipboardLimitMb,
+              message: `请输入正整数。剪贴板协议支持最高 ${maxClipboardLimitMb} MB。` }]}
+            extra={<div className="settings-transfer-limit">
+              {clipboardLimitMb > defaultClipboardLimitMb && <p className="settings-limit-warning" role="status">
+                大文件会占用更多内存，可能传输超时或拖慢后续同步。
+              </p>}
+              <p>默认 100 MB。发送端和接收端都需允许对应大小。大文件建议使用
+                <Button type="link" size="small" htmlType="button" onClick={onOpenQuickTransfer}>文件快传</Button>
+              </p>
+            </div>}>
+            <InputNumber />
+          </Form.Item>
         </section>
       </div>
       <div className="settings-actions">

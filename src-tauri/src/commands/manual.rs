@@ -1,5 +1,4 @@
 use std::collections::{HashMap, HashSet};
-use std::io::Read;
 use std::sync::atomic::AtomicU64;
 use std::thread;
 
@@ -7,11 +6,8 @@ use serde::Serialize;
 use tauri::ipc::Channel;
 
 use crate::clipboard::read_current_clipboard;
-use crate::config::{DeviceGroup, PairedReceiver, SavedTarget, SendTarget, MAX_SEND_TARGETS};
-use crate::network::{
-    manual::{send_frames, Delivery, DeliveryState, SendFrame},
-    MAX_MESSAGE_SIZE,
-};
+use crate::config::{clipboard_limit_error, DeviceGroup, PairedReceiver, SavedTarget, SendTarget, MAX_SEND_TARGETS};
+use crate::network::manual::{read_file_frame, send_frames, Delivery, DeliveryState, SendFrame};
 
 use super::*;
 
@@ -286,8 +282,9 @@ pub(crate) async fn send_once(
         return Err("请勾选已保存的接收设备。".into());
     }
 
+    let limit = state.clipboard_limit.load(Ordering::Relaxed);
     let (payload, deliveries) = tauri::async_runtime::spawn_blocking(move || {
-        let payload = prepare_clipboard(read_current_clipboard()?)?;
+        let payload = prepare_clipboard(read_current_clipboard()?, limit)?;
         let deliveries = thread::scope(|scope| {
             let workers: Vec<_> = targets
                 .into_iter()
@@ -364,6 +361,10 @@ pub(crate) async fn retry_send_to_device(
         (Arc::clone(&batch.payload), start)
     };
 
+    let limit = state.clipboard_limit.load(Ordering::Relaxed);
+    if payload.frames.iter().skip(start).map(|frame| frame.data.len()).sum::<usize>() > limit {
+        return Err(clipboard_limit_error(limit));
+    }
     let (delivery, payload) = tauri::async_runtime::spawn_blocking(move || {
         (deliver(target, &payload.frames, start, Some(&progress)), payload)
     })
@@ -433,13 +434,11 @@ pub(super) fn record_delivery(
     let _ = app.emit("clipboard-changed", &entry);
 }
 
-const BATCH_LIMIT_ERROR: &str = "同一批剪贴板内容最多 100 MB，请分批发送。";
-
-pub(super) fn prepare_clipboard(content: ClipboardContent) -> Result<PreparedClipboard, String> {
+pub(super) fn prepare_clipboard(content: ClipboardContent, limit: usize) -> Result<PreparedClipboard, String> {
     let (label, frames) = match content {
         ClipboardContent::Text(text) => {
-            if text.len() > MAX_MESSAGE_SIZE {
-                return Err(BATCH_LIMIT_ERROR.into());
+            if text.len() > limit {
+                return Err(clipboard_limit_error(limit));
             }
             (
                 "文本".into(),
@@ -454,8 +453,8 @@ pub(super) fn prepare_clipboard(content: ClipboardContent) -> Result<PreparedCli
             height,
             bytes,
         } => {
-            if bytes.len() > MAX_MESSAGE_SIZE - 8 {
-                return Err(BATCH_LIMIT_ERROR.into());
+            if bytes.len().saturating_add(8) > limit {
+                return Err(clipboard_limit_error(limit));
             }
             let data = encode_image(width, height, &bytes)?;
             (
@@ -470,10 +469,10 @@ pub(super) fn prepare_clipboard(content: ClipboardContent) -> Result<PreparedCli
             if paths.is_empty() {
                 return Err("剪贴板文件列表为空。".into());
             }
-            let mut remaining = MAX_MESSAGE_SIZE;
+            let mut remaining = limit;
             let mut frames = Vec::new();
             for path in &paths {
-                let data = read_file_frame(Path::new(path), remaining)?;
+                let data = read_file_frame(Path::new(path), remaining, limit)?;
                 remaining -= data.len();
                 frames.push(SendFrame {
                     kind: TYPE_FILE,
@@ -486,41 +485,24 @@ pub(super) fn prepare_clipboard(content: ClipboardContent) -> Result<PreparedCli
     Ok(PreparedClipboard { label, frames })
 }
 
-fn read_file_frame(path: &Path, remaining: usize) -> Result<Vec<u8>, String> {
-    let filename = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .ok_or("文件名无效。")?;
-    let file = std::fs::File::open(path).map_err(|_| format!("无法读取文件 {filename}。"))?;
-    let stat = file
-        .metadata()
-        .map_err(|_| format!("无法读取文件 {filename}。"))?;
-    if !stat.is_file() {
-        return Err(format!("请复制文件后发送，{filename} 不是普通文件。"));
-    }
-    let mut data = FileMetadata {
-        filename: filename.to_string(),
-        file_size: stat.len(),
-    }
-    .to_bytes();
-    let total = u64::try_from(data.len())
-        .unwrap_or(u64::MAX)
-        .saturating_add(stat.len());
-    if total > remaining as u64 {
-        return Err(BATCH_LIMIT_ERROR.into());
-    }
-    file.take(stat.len() + 1)
-        .read_to_end(&mut data)
-        .map_err(|_| format!("读取文件 {filename} 失败。"))?;
-    if data.len() as u64 != total {
-        return Err(format!("文件 {filename} 在读取时已发生变化，请重新发送。"));
-    }
-    Ok(data)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_batches_use_the_limit_for_the_sum_of_the_encoded_files() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = ["one.txt", "two.txt"].map(|name| {
+            let path = directory.path().join(name);
+            std::fs::write(&path, vec![b'x'; 700 * 1024]).unwrap();
+            path.to_string_lossy().into_owned()
+        }).to_vec();
+        let mb = crate::config::BYTES_PER_MB;
+        let rejected = prepare_clipboard(ClipboardContent::Files(paths.clone()), mb);
+        assert!(rejected.err().unwrap().contains("1 MB"));
+        let prepared = prepare_clipboard(ClipboardContent::Files(paths), 2 * mb).unwrap();
+        assert_eq!(prepared.frames.len(), 2);
+    }
 
     #[test]
     fn address_book_rejects_equivalent_duplicates() {
@@ -544,7 +526,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("clipshare-manual-{suffix}.txt"));
         std::fs::write(&path, b"snapshot").unwrap();
         let prepared =
-            prepare_clipboard(ClipboardContent::Files(vec![path.to_string_lossy().into()]))
+            prepare_clipboard(ClipboardContent::Files(vec![path.to_string_lossy().into()]), DEFAULT_CLIPBOARD_LIMIT)
                 .unwrap();
         std::fs::write(&path, b"changed").unwrap();
         assert_eq!(

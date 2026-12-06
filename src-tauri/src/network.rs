@@ -2,7 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, Shutdown, TcpListener, TcpStream, ToSocketAddrs};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -15,7 +16,6 @@ pub(crate) mod manual;
 pub(crate) mod push;
 use receiver::{ReceiveBudget, ReceiverGroup};
 
-pub(crate) const MAX_MESSAGE_SIZE: usize = 100 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(3);
 #[cfg(not(test))]
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
@@ -34,7 +34,14 @@ const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 #[cfg(test)]
 const HEARTBEAT_TIMEOUT: Duration = Duration::from_millis(350);
 const MESSAGE_ACK_TIMEOUT: Duration = Duration::from_secs(5);
-use crate::config::AppConfig;
+use crate::config::{clipboard_limit_error, AppConfig, DEFAULT_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT};
+
+fn frame_limit(kind: u8, clipboard_limit: usize) -> usize {
+    match kind {
+        TYPE_TEXT | TYPE_IMAGE | TYPE_FILE => clipboard_limit,
+        _ => DEFAULT_CLIPBOARD_LIMIT,
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -135,7 +142,7 @@ pub struct NetworkManager {
     sender: Arc<Mutex<Option<TcpStream>>>,
     receiver: Arc<Mutex<Option<TcpStream>>>,
     receiver_group: Mutex<Option<Arc<ReceiverGroup>>>,
-    config: Arc<Mutex<AppConfig>>,
+    clipboard_limit: Arc<AtomicUsize>,
     session: Arc<AtomicU64>,
     next_sequence: AtomicU16,
     client_target: Arc<Mutex<Option<ClientTarget>>>,
@@ -145,6 +152,11 @@ pub struct NetworkManager {
 
 impl NetworkManager {
     pub fn new() -> Self {
+        let limit = AppConfig::load().clipboard_limit().unwrap_or(DEFAULT_CLIPBOARD_LIMIT);
+        Self::with_clipboard_limit(Arc::new(AtomicUsize::new(limit)))
+    }
+
+    pub(crate) fn with_clipboard_limit(clipboard_limit: Arc<AtomicUsize>) -> Self {
         Self {
             status: Arc::new(Mutex::new(ConnectionSnapshot {
                 status: ConnectionStatus::Disconnected,
@@ -157,17 +169,13 @@ impl NetworkManager {
             sender: Arc::new(Mutex::new(None)),
             receiver: Arc::new(Mutex::new(None)),
             receiver_group: Mutex::new(None),
-            config: Arc::new(Mutex::new(AppConfig::load())),
+            clipboard_limit,
             session: Arc::new(AtomicU64::new(0)),
             next_sequence: AtomicU16::new(1),
             client_target: Arc::new(Mutex::new(None)),
             status_handler: Arc::new(Mutex::new(None)),
             ack_waiters: Arc::new(Mutex::new(HashMap::new())),
         }
-    }
-
-    pub fn set_config(&self, config: AppConfig) {
-        *self.config.lock().unwrap() = config;
     }
 
     pub fn get_status(&self) -> ConnectionStatus {
@@ -342,6 +350,7 @@ impl NetworkManager {
         sender: Arc<Mutex<Option<TcpStream>>>,
         ack_waiters: Arc<Mutex<HashMap<u16, AckWaiter>>>,
         budget: Option<&ReceiveBudget>,
+        clipboard_limit: &AtomicUsize,
     ) -> ConnectionEnd {
         let mut processed_sequences = HashSet::new();
         let mut processed_sequence_order = VecDeque::new();
@@ -374,19 +383,38 @@ impl NetworkManager {
                         }
                         continue;
                     }
-                    if h.data_len as usize > MAX_MESSAGE_SIZE {
+                    let size = h.data_len as usize;
+                    if size > MAX_CLIPBOARD_LIMIT {
                         return ConnectionEnd::ProtocolError;
                     }
+                    let clipboard_limit = clipboard_limit.load(Ordering::Relaxed);
+                    let limit = frame_limit(h.msg_type, clipboard_limit);
+                    if size > limit {
+                        // Keep the next frame aligned without buffering a rejected payload.
+                        let mut payload = (&mut receiver).take(u64::from(h.data_len));
+                        match std::io::copy(&mut payload, &mut std::io::sink()) {
+                            Ok(read) if read == u64::from(h.data_len) => {}
+                            Ok(_) => return ConnectionEnd::PeerClosed,
+                            Err(error) => return Self::connection_end_from_io(&error),
+                        }
+                        if Self::write_sender_control_frame(&sender, TYPE_NACK, h.sequence).is_err() {
+                            return ConnectionEnd::PeerClosed;
+                        }
+                        continue;
+                    }
                     let _reservation = match budget {
-                        Some(budget) => match budget.reserve(h.data_len as usize) {
+                        Some(budget) => match budget.reserve(size, clipboard_limit) {
                             Some(reservation) => Some(reservation),
                             None => return ConnectionEnd::ReceiveBudgetExceeded,
                         },
                         None => None,
                     };
-                    let mut data = vec![0u8; h.data_len as usize];
-                    if let Err(error) = receiver.read_exact(&mut data) {
-                        return Self::connection_end_from_io(&error);
+                    // Grow with bytes received instead of allocating the declared size up front.
+                    let mut data = Vec::new();
+                    match (&mut receiver).take(u64::from(h.data_len)).read_to_end(&mut data) {
+                        Ok(read) if read == size => {}
+                        Ok(_) => return ConnectionEnd::PeerClosed,
+                        Err(error) => return Self::connection_end_from_io(&error),
                     }
                     if session.load(Ordering::SeqCst) != session_id {
                         return ConnectionEnd::Stopped;
@@ -457,6 +485,7 @@ impl NetworkManager {
             | std::io::ErrorKind::ConnectionReset
             | std::io::ErrorKind::NotConnected
             | std::io::ErrorKind::BrokenPipe => ConnectionEnd::PeerClosed,
+            std::io::ErrorKind::OutOfMemory => ConnectionEnd::ReceiveBudgetExceeded,
             _ => ConnectionEnd::ProtocolError,
         }
     }
@@ -635,6 +664,7 @@ impl NetworkManager {
         let status_handler = self.status_handler.clone();
         let session = self.session.clone();
         let ack_waiters = self.ack_waiters.clone();
+        let clipboard_limit = Arc::clone(&self.clipboard_limit);
 
         thread::spawn(move || loop {
             if session.load(Ordering::SeqCst) != session_id {
@@ -687,6 +717,7 @@ impl NetworkManager {
                         sender.clone(),
                         ack_waiters.clone(),
                         None,
+                        &clipboard_limit,
                     );
                     Self::fail_ack_waiters_for(&ack_waiters);
                     heartbeat_stop.store(true, Ordering::SeqCst);
@@ -759,6 +790,7 @@ impl NetworkManager {
         let session = self.session.clone();
         let client_target = self.client_target.clone();
         let ack_waiters = self.ack_waiters.clone();
+        let clipboard_limit = Arc::clone(&self.clipboard_limit);
 
         thread::spawn(move || {
             let mut retry_delay = Duration::from_millis(250);
@@ -825,6 +857,7 @@ impl NetworkManager {
                             sender.clone(),
                             ack_waiters.clone(),
                             None,
+                            &clipboard_limit,
                         );
                         Self::fail_ack_waiters_for(&ack_waiters);
                         heartbeat_stop.store(true, Ordering::SeqCst);
@@ -878,8 +911,9 @@ impl NetworkManager {
         if self.suppress_automatic_sends() {
             return Err("This connection mode does not automatically send clipboard content".to_string());
         }
-        if data.len() > MAX_MESSAGE_SIZE {
-            return Err("Message exceeds the 100 MB transfer limit".to_string());
+        let limit = frame_limit(msg_type, self.clipboard_limit.load(Ordering::Relaxed));
+        if data.len() > limit {
+            return Err(clipboard_limit_error(limit));
         }
         let session_id = self.session.load(Ordering::SeqCst);
         let result = {
@@ -912,7 +946,10 @@ impl NetworkManager {
         data: &[u8],
         sequence: u16,
     ) -> std::io::Result<()> {
-        let header = MessageHeader::new(msg_type, data.len() as u32, sequence);
+        let data_len = u32::try_from(data.len()).map_err(|_| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "Clipboard frame is too large")
+        })?;
+        let header = MessageHeader::new(msg_type, data_len, sequence);
         stream.write_all(&header.to_bytes())?;
         stream.write_all(data)?;
         stream.flush()
@@ -964,14 +1001,9 @@ impl NetworkManager {
             return Ok(());
         }
 
-        let (reason, error) = if completion == Some(false) {
-            ("message rejected; retrying", "Peer rejected the message")
-        } else {
-            (
-                "message acknowledgement timeout; retrying",
-                "Peer did not acknowledge the message",
-            )
-        };
+        if completion == Some(false) {
+            return Err("接收端拒绝了内容，请检查对方的剪贴板同步上限和接收状态。".into());
+        }
         if self.session.load(Ordering::SeqCst) == session_id {
             self.close_streams();
             self.fail_ack_waiters();
@@ -980,11 +1012,11 @@ impl NetworkManager {
                 &self.status_handler,
                 session_id,
                 self.status_after_connection_loss(),
-                reason,
+                "message acknowledgement timeout; retrying",
                 None,
             );
         }
-        Err(error.to_string())
+        Err("Peer did not acknowledge the message".into())
     }
 
     pub fn send_text(&self, text: &str) -> Result<(), String> {
@@ -997,8 +1029,18 @@ impl NetworkManager {
     }
 
     pub fn send_image(&self, width: usize, height: usize, data: &[u8]) -> Result<(), String> {
+        let limit = self.clipboard_limit.load(Ordering::Relaxed);
+        if data.len().saturating_add(8) > limit {
+            return Err(clipboard_limit_error(limit));
+        }
         let payload = encode_image(width, height, data)?;
         self.send_with_ack(TYPE_IMAGE, &payload)
+    }
+
+    pub(crate) fn send_file_path(&self, path: &Path) -> Result<(), String> {
+        let limit = self.clipboard_limit.load(Ordering::Relaxed);
+        let payload = manual::read_file_frame(path, limit, limit)?;
+        self.send_with_ack(TYPE_FILE, &payload)
     }
 
     pub fn send_file_data(&self, filename: &str, contents: &[u8]) -> Result<(), String> {
@@ -1014,15 +1056,16 @@ impl NetworkManager {
     ) -> Result<(), String> {
         let capacity = usize::try_from(file_size)
             .map_err(|_| "File is too large for this platform".to_string())?;
-        if capacity > MAX_MESSAGE_SIZE {
-            return Err("Message exceeds the 100 MB transfer limit".to_string());
+        let limit = self.clipboard_limit.load(Ordering::Relaxed);
+        if capacity > limit {
+            return Err(clipboard_limit_error(limit));
         }
         let mut contents = Vec::with_capacity(capacity);
         for chunk in chunks {
-            contents.extend_from_slice(&chunk);
-            if contents.len() > MAX_MESSAGE_SIZE {
-                return Err("Message exceeds the 100 MB transfer limit".to_string());
+            if contents.len().saturating_add(chunk.len()) > limit {
+                return Err(clipboard_limit_error(limit));
             }
+            contents.extend_from_slice(&chunk);
         }
         if contents.len() as u64 != file_size {
             return Err("File contents do not match the declared size".to_string());
@@ -1366,10 +1409,39 @@ mod tests {
         wait_for_connected(&[&server, &client]);
 
         let error = client.send_text("rejected clipboard").unwrap_err();
-        assert!(error.contains("rejected"));
+        assert!(error.contains("接收端拒绝"));
 
         client.disconnect();
         server.disconnect();
+    }
+
+    #[test]
+    fn connected_receiver_applies_a_limit_change_to_the_next_message() {
+        let port = available_port();
+        let receiver = NetworkManager::new();
+        let sender = NetworkManager::new();
+        let (received, contents) = std::sync::mpsc::channel();
+        receiver.start_receiver(port, move |data, _, _| received.send(data).unwrap()).unwrap();
+        sender.connect_to_server("127.0.0.1", port, |_, _| {}).unwrap();
+        wait_for_connected(&[&receiver, &sender]);
+
+        receiver.clipboard_limit.store(crate::config::BYTES_PER_MB, Ordering::Relaxed);
+        assert!(sender.send_text(&"x".repeat(1024 * 1024 + 1)).is_err());
+        assert!(contents.try_recv().is_err());
+        sender.send_text("still connected").unwrap();
+        assert_eq!(contents.recv_timeout(Duration::from_secs(2)).unwrap(), b"still connected");
+
+        receiver.clipboard_limit.store(2 * crate::config::BYTES_PER_MB, Ordering::Relaxed);
+        let payload = "x".repeat(crate::config::BYTES_PER_MB + 1);
+        sender.send_text(&payload).unwrap();
+        assert_eq!(contents.recv_timeout(Duration::from_secs(2)).unwrap(), payload.as_bytes());
+
+        sender.clipboard_limit.store(crate::config::BYTES_PER_MB, Ordering::Relaxed);
+        assert!(sender.send_text(&payload).unwrap_err().contains("1 MB"));
+        assert!(contents.try_recv().is_err());
+
+        sender.disconnect();
+        receiver.disconnect();
     }
 
     #[test]

@@ -2,7 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-capability",
   "description": "Main window permissions",
-  "windows": ["main", "clipboard-inbox"],
+  "windows": ["main", "clipboard-inbox", "quick-transfer-popup"],
   "permissions": [
     "core:default",
     "notification:default"

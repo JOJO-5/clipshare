@@ -3,7 +3,7 @@ import type { ConnectionSnapshot } from '../connection'
 import type { PushSnapshot } from '../push'
 
 export type ConnectionPresentation = {
-  phase: 'idle' | 'waiting' | 'connecting' | 'reconnecting' | 'connected' | 'error'
+  phase: 'idle' | 'waiting' | 'connecting' | 'reconnecting' | 'connected' | 'paused' | 'error'
   label: string
 }
 
@@ -12,6 +12,7 @@ export function connectionPresentation(connection: ConnectionSnapshot | null, er
   if (push.active) {
     const online = push.peers.filter(peer => peer.phase === 'connected').length
     const total = push.peers.length
+    if (push.paused) return { phase: 'paused', label: `推送已暂停 · ${online} 台保持连接` }
     if (!total) return { phase: 'waiting', label: '推送开启 · 未选设备' }
     if (online) return { phase: 'connected', label: `自动推送 · ${online}/${total} 台已连接` }
     if (push.peers.some(peer => peer.phase === 'connecting')) return { phase: 'connecting', label: '正在连接接收设备' }

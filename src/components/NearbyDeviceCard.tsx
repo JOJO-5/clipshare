@@ -1,4 +1,4 @@
-import { DesktopOutlined } from '@ant-design/icons'
+import { CheckOutlined, DesktopOutlined } from '@ant-design/icons'
 import { Button } from 'antd'
 import type { MouseEvent, ReactNode } from 'react'
 import { VISIBLE_RADAR_DEVICES } from './NearbyScanStatus'
@@ -8,7 +8,7 @@ export function NearbyDeviceList({ count, children }: { count: number; children:
   const overflow = count - VISIBLE_RADAR_DEVICES
   return (
     <details className="nearby-device-details">
-      <summary>设备详情{overflow > 0 && <span>另有 {overflow} 台</span>}</summary>
+      <summary>{overflow > 0 ? `查看全部 ${count} 台设备` : '查看设备地址'}</summary>
       <ul className="nearby-devices" aria-label="已发现设备">{children}</ul>
     </details>
   )
@@ -34,6 +34,7 @@ export function NearbyDeviceCard({ name, address, status, disabled, selected, on
           <span title={address}>{address}</span>
           {status && <small>{status}</small>}
         </span>
+        {selected && <CheckOutlined className="nearby-device-check" aria-hidden="true" />}
       </button>
       {onPair && (
         <Button size="small" aria-label={`配对 ${name}`} disabled={pairDisabled}

@@ -9,6 +9,29 @@ pub(crate) struct SendFrame {
     pub data: Vec<u8>,
 }
 
+pub(crate) fn read_file_frame(path: &Path, remaining: usize, limit: usize) -> Result<Vec<u8>, String> {
+    let filename = path.file_name().and_then(|name| name.to_str()).ok_or("文件名无效。")?;
+    let file = std::fs::File::open(path).map_err(|_| format!("无法读取文件 {filename}。"))?;
+    let stat = file.metadata().map_err(|_| format!("无法读取文件 {filename}。"))?;
+    if !stat.is_file() {
+        return Err(format!("请复制文件后发送，{filename} 不是普通文件。"));
+    }
+    let mut data = FileMetadata { filename: filename.to_string(), file_size: stat.len() }.to_bytes();
+    let total = (data.len() as u64).saturating_add(stat.len());
+    if total > remaining as u64 {
+        return Err(clipboard_limit_error(limit));
+    }
+    data.try_reserve_exact(stat.len() as usize + 1)
+        .map_err(|_| "内存不足，无法准备剪贴板文件。请使用文件快传。")?;
+    file.take(stat.len() + 1)
+        .read_to_end(&mut data)
+        .map_err(|_| format!("读取文件 {filename} 失败。"))?;
+    if data.len() as u64 != total {
+        return Err(format!("文件 {filename} 在读取时已发生变化，请重新发送。"));
+    }
+    Ok(data)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum DeliveryState {
@@ -119,7 +142,7 @@ fn wait_for_delivery(stream: &mut TcpStream, sequence: u16) -> Result<(), (&'sta
         match (header.msg_type, header.sequence) {
             (TYPE_ACK, received) if received == sequence => return Ok(()),
             (TYPE_NACK, received) if received == sequence => {
-                return Err(("接收端未能写入这次内容。", false))
+                return Err(("接收端拒绝了内容，请检查对方的剪贴板同步上限和接收状态。", false))
             }
             _ => {}
         }

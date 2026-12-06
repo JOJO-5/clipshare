@@ -4,11 +4,13 @@ import { ConfigProvider, theme } from 'antd'
 import zhCN from 'antd/locale/zh_CN'
 import App from './App'
 import { ClipboardInbox } from './components/ClipboardInbox'
+import { QuickTransferPopup } from './components/QuickTransferPopup'
 import './index.css'
 
 const colorModeKey = 'clipshare.color-mode'
 const view = new URLSearchParams(window.location.search)
 const inboxView = view.get('view') === 'inbox'
+const quickPopupView = view.get('view') === 'quick-popup'
 type ColorMode = 'dark' | 'light'
 
 function readColorMode(): ColorMode {
@@ -25,7 +27,7 @@ function Root() {
 
   useLayoutEffect(() => {
     document.documentElement.dataset.colorMode = mode
-    if (inboxView) return
+    if (inboxView || quickPopupView) return
     try {
       window.localStorage.setItem(colorModeKey, mode)
     } catch {
@@ -34,8 +36,8 @@ function Root() {
   }, [mode])
 
   useLayoutEffect(() => {
-    if (!inboxView) return
-    document.documentElement.dataset.inboxView = view.get('acrylic') === '1' ? 'acrylic' : 'solid'
+    if (!inboxView && !quickPopupView) return
+    if (inboxView) document.documentElement.dataset.inboxView = view.get('acrylic') === '1' ? 'acrylic' : 'solid'
     const syncTheme = (event: StorageEvent) => {
       if (event.key === colorModeKey) setMode(readColorMode())
     }
@@ -62,7 +64,9 @@ function Root() {
         motionDurationMid: '160ms',
       },
     }}>
-      <App lightMode={light} onToggleTheme={() => setMode(light ? 'dark' : 'light')} />
+      {quickPopupView
+        ? <QuickTransferPopup />
+        : <App lightMode={light} onToggleTheme={() => setMode(light ? 'dark' : 'light')} />}
     </ConfigProvider>
   )
 }

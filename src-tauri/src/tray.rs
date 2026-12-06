@@ -8,7 +8,7 @@ use crate::{
     commands::{manual, AppState},
     config::AppConfig,
     logger::LogEntry,
-    quick_transfer::QuickTransferState,
+    quick_transfer::{QuickTransferState, QuickTrayStatus},
 };
 
 pub(crate) const ID: &str = "clipshare";
@@ -18,25 +18,28 @@ pub(crate) struct QuickMenuItem(MenuItem<tauri::Wry>);
 
 impl QuickMenuItem {
     pub(crate) fn new(app: &AppHandle) -> tauri::Result<Self> {
-        MenuItem::with_id(app, "quick-pending", "查看快传请求", false, None::<&str>).map(Self)
+        MenuItem::with_id(app, "quick-pending", "快传接收", true, None::<&str>).map(Self)
     }
 }
 
-pub(crate) fn icon(pending: bool) -> tauri::Result<Image<'static>> {
+pub(crate) fn icon(status: Option<QuickTrayStatus>) -> tauri::Result<Image<'static>> {
     let icon = Image::from_bytes(include_bytes!("../icons/32x32.png"))?;
-    if !pending {
-        return Ok(icon);
-    }
+    let color = match status {
+        Some(QuickTrayStatus::Pending | QuickTrayStatus::NeedsAttention) => [255, 192, 49, 255],
+        Some(QuickTrayStatus::Receiving) => [78, 193, 255, 255],
+        Some(QuickTrayStatus::Complete) => [113, 232, 142, 255],
+        None => return Ok(icon),
+    };
     let width = icon.width();
     let height = icon.height();
     let mut pixels = icon.rgba().to_vec();
     for y in 0..height {
         for x in 0..width {
-            let dx = i64::from(x) - (i64::from(width) - 7);
-            let dy = i64::from(y) - 6;
+            let dx = i64::from(x) - (i64::from(width) - 9);
+            let dy = i64::from(y) - 9;
             let radius = dx * dx + dy * dy;
-            if radius <= 36 {
-                let color = if radius <= 16 { [210, 174, 255, 255] } else { [42, 28, 79, 255] };
+            if radius <= 64 {
+                let color = if radius <= 36 { color } else { [27, 21, 49, 255] };
                 let offset = ((y * width + x) * 4) as usize;
                 pixels[offset..offset + 4].copy_from_slice(&color);
             }
@@ -70,27 +73,42 @@ pub(crate) fn menu(app: &AppHandle) -> tauri::Result<Menu<tauri::Wry>> {
 pub(crate) fn refresh_quick_alert(app: &AppHandle) {
     let handle = app.clone();
     let _ = app.run_on_main_thread(move || {
+        let status = handle.state::<QuickTransferState>().tray_status();
+        if status != Some(QuickTrayStatus::Pending) {
+            crate::quick_popup::hide(&handle);
+        }
         if let Some(tray) = handle.tray_by_id(ID) {
-            let pending = handle.state::<QuickTransferState>().pending().is_some();
-            let title = if pending { "ClipShare · 有快传请求，点击查看" } else { "ClipShare 剪贴板共享" };
-            let _ = tray.set_tooltip(Some(title));
-            if let Ok(image) = icon(pending) {
+            let label = match status {
+                Some(QuickTrayStatus::Pending) => "有快传请求 · 点击确认",
+                Some(QuickTrayStatus::Receiving) => "快传接收中",
+                Some(QuickTrayStatus::Complete) => "快传已接收 · 查看结果",
+                Some(QuickTrayStatus::NeedsAttention) => "快传未完成 · 查看原因",
+                None => "快传接收",
+            };
+            let _ = tray.set_tooltip(Some(format!("ClipShare · {label}")));
+            if let Ok(image) = icon(status) {
                 let _ = tray.set_icon(Some(image));
             }
-            let _ = handle.state::<QuickMenuItem>().0.set_enabled(pending);
+            let _ = handle.state::<QuickMenuItem>().0.set_text(label);
         }
     });
 }
 
 #[cfg(windows)]
 pub(crate) fn notify_quick_request(app: &AppHandle, id: u64) {
-    if app.get_webview_window("main")
-        .is_some_and(|window| window.is_focused().unwrap_or(false))
-        || app.state::<QuickTransferState>().pending() != Some(id)
-    {
-        return;
-    }
-    show_desktop_alert(app, id);
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if handle.get_webview_window("main")
+            .is_some_and(|window| window.is_focused().unwrap_or(false))
+            || handle.state::<QuickTransferState>().pending() != Some(id)
+        {
+            return;
+        }
+        if let Err(error) = crate::quick_popup::show(&handle) {
+            log::debug!("Could not show quick transfer popup: {error}");
+            show_desktop_alert(&handle, id);
+        }
+    });
 }
 
 #[cfg(all(windows, not(feature = "win7-compat")))]
@@ -102,7 +120,7 @@ fn show_desktop_alert(app: &AppHandle, id: u64) {
         .on_activated(move |_| {
             let app = app_handle.clone();
             let _ = app_handle.run_on_main_thread(move || {
-                if app.state::<QuickTransferState>().pending() == Some(id) {
+                if app.state::<QuickTransferState>().has_tray_alert(id) {
                     show_quick_transfer(&app);
                 }
             });
@@ -122,7 +140,7 @@ fn show_desktop_alert(app: &AppHandle, id: u64) {
         }
         let mut notification = win7_notifications::Notification::new();
         notification.summary("ClipShare 收到快传请求").body("点击 ClipShare 托盘图标查看。");
-        if let Ok(image) = icon(true) {
+        if let Ok(image) = icon(Some(QuickTrayStatus::Pending)) {
             notification.icon(image.rgba().to_vec(), image.width(), image.height());
         }
         let _ = notification.show();

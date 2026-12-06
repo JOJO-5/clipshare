@@ -1,5 +1,4 @@
 use std::net::SocketAddr;
-use std::sync::atomic::AtomicUsize;
 
 use super::*;
 
@@ -10,12 +9,12 @@ const RECEIVE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
 pub(super) struct ReceiveBudget(AtomicUsize);
 
 impl ReceiveBudget {
-    pub(super) fn reserve(&self, size: usize) -> Option<ReceiveReservation<'_>> {
+    pub(super) fn reserve(&self, size: usize, clipboard_limit: usize) -> Option<ReceiveReservation<'_>> {
         self.0
             .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
                 current
                     .checked_add(size)
-                    .filter(|total| *total <= RECEIVE_BUDGET_BYTES)
+                    .filter(|total| *total <= RECEIVE_BUDGET_BYTES.max(clipboard_limit))
             })
             .ok()?;
         Some(ReceiveReservation { budget: self, size })
@@ -38,6 +37,7 @@ type ReceiverHandler = Arc<dyn Fn(Vec<u8>, u8, IpAddr) -> Result<(), String> + S
 pub(super) struct ReceiverGroup {
     peers: Mutex<HashMap<SocketAddr, TcpStream>>,
     budget: ReceiveBudget,
+    clipboard_limit: Arc<AtomicUsize>,
     session: Arc<AtomicU64>,
     session_id: u64,
     status: Arc<Mutex<ConnectionSnapshot>>,
@@ -148,6 +148,7 @@ impl ReceiverGroup {
             Arc::clone(&sender),
             Arc::new(Mutex::new(HashMap::new())),
             Some(&self.budget),
+            &self.clipboard_limit,
         );
         heartbeat_stop.store(true, Ordering::SeqCst);
         if let Some(stream) = sender.lock().unwrap().take() {
@@ -170,6 +171,7 @@ impl NetworkManager {
         let group = Arc::new(ReceiverGroup {
             peers: Mutex::new(HashMap::new()),
             budget: ReceiveBudget::default(),
+            clipboard_limit: Arc::clone(&self.clipboard_limit),
             session: Arc::clone(&self.session),
             session_id,
             status: Arc::clone(&self.status),
@@ -206,10 +208,10 @@ mod tests {
     #[test]
     fn receiver_reuses_memory_after_a_payload_is_released() {
         let budget = ReceiveBudget::default();
-        let large = budget.reserve(MAX_MESSAGE_SIZE).unwrap();
-        assert!(budget.reserve(MAX_MESSAGE_SIZE).is_none());
-        assert!(budget.reserve(256).is_some());
+        let large = budget.reserve(DEFAULT_CLIPBOARD_LIMIT, DEFAULT_CLIPBOARD_LIMIT).unwrap();
+        assert!(budget.reserve(DEFAULT_CLIPBOARD_LIMIT, DEFAULT_CLIPBOARD_LIMIT).is_none());
+        assert!(budget.reserve(256, DEFAULT_CLIPBOARD_LIMIT).is_some());
         drop(large);
-        assert!(budget.reserve(MAX_MESSAGE_SIZE).is_some());
+        assert!(budget.reserve(MAX_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).is_some());
     }
 }

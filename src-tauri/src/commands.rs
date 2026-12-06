@@ -1,13 +1,13 @@
 use crate::autostart::set_autostart;
 use crate::clipboard::{ClipboardContent, ClipboardListener, ClipboardSuppression};
-use crate::config::{AppConfig, StartupConnection};
+use crate::config::{AppConfig, StartupConnection, DEFAULT_CLIPBOARD_LIMIT};
 use crate::logger::{LogEntry, RecentLogs};
 use crate::network::{ConnectionSnapshot, ConnectionStatus};
 use crate::network::NetworkManager;
 use crate::protocol::*;
 use crate::wechat_monitor::{MessageTracker, WeChatMonitor};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 use tauri::{command, Emitter, Manager, State};
@@ -107,6 +107,8 @@ fn log_pending_save_error(error: &str) {
 
 pub struct AppState {
     pub network: Arc<Mutex<NetworkManager>>,
+    clipboard_limit: Arc<AtomicUsize>,
+    preferences_write: Mutex<()>,
     pub logs: Arc<Mutex<RecentLogs>>,
     pub clipboard_listener: Mutex<Option<ClipboardListener>>,
     pub clipboard_suppression: Arc<ClipboardSuppression>,
@@ -122,8 +124,11 @@ pub struct AppState {
 impl Default for AppState {
     fn default() -> Self {
         let config = AppConfig::load();
+        let clipboard_limit = Arc::new(AtomicUsize::new(config.clipboard_limit().unwrap_or(DEFAULT_CLIPBOARD_LIMIT)));
         Self {
-            network: Arc::new(Mutex::new(NetworkManager::new())),
+            network: Arc::new(Mutex::new(NetworkManager::with_clipboard_limit(Arc::clone(&clipboard_limit)))),
+            clipboard_limit,
+            preferences_write: Mutex::new(()),
             logs: Arc::new(Mutex::new(RecentLogs::default())),
             clipboard_listener: Mutex::new(None),
             clipboard_suppression: Arc::new(ClipboardSuppression::new()),
@@ -180,6 +185,9 @@ async fn write_preferences(
     preserve_connection: bool,
 ) -> Result<AppConfig, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let limit = config.clipboard_limit()?;
+        let state = window.state::<AppState>();
+        let _write = state.preferences_write.lock().map_err(|_| "设置暂时不可用。")?;
         let mut update_monitor = false;
         let config = AppConfig::update(|saved| {
             config.device_groups.clone_from(&saved.device_groups);
@@ -201,7 +209,6 @@ async fn write_preferences(
                 config.port = saved.port;
                 config.target_ip = saved.target_ip.clone();
                 config.target_port = saved.target_port;
-                config.max_file_size = saved.max_file_size;
                 config.send_targets.clone_from(&saved.send_targets);
                 config.selected_send_targets.clone_from(&saved.selected_send_targets);
                 config.resume_connection = saved.resume_connection;
@@ -214,10 +221,9 @@ async fn write_preferences(
             *saved = config;
             Ok(())
         })?;
-        window
-            .state::<AppState>()
-            .minimize_to_tray
-            .store(config.minimize_to_tray, Ordering::Relaxed);
+        state.clipboard_limit.store(limit, Ordering::Relaxed);
+        state.minimize_to_tray.store(config.minimize_to_tray, Ordering::Relaxed);
+        drop(_write);
         if update_monitor {
             refresh_wechat_in_background(window);
         }
@@ -309,18 +315,16 @@ pub fn start_server(
     state: State<AppState>,
 ) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let config = AppConfig::update(|config| config.remember_server_connection(port))?;
+    AppConfig::update(|config| config.remember_server_connection(port))?;
     state.push.pause(window.app_handle());
-    state.network.lock().unwrap().set_config(config);
     start_listening_with_state(port, false, window.app_handle().clone(), state.inner())
 }
 
 #[command]
 pub fn start_receiver(port: u16, window: tauri::Window, state: State<AppState>) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let config = AppConfig::update(|config| config.remember_receiver_connection(port))?;
+    AppConfig::update(|config| config.remember_receiver_connection(port))?;
     state.push.pause(window.app_handle());
-    state.network.lock().unwrap().set_config(config);
     start_listening_with_state(port, true, window.app_handle().clone(), state.inner())
 }
 
@@ -354,9 +358,8 @@ pub fn connect_to_server(
     state: State<AppState>,
 ) -> Result<(), String> {
     let _operation = state.manual_send.try_operation()?;
-    let config = AppConfig::update(|config| config.remember_client_connection(&ip, port))?;
+    AppConfig::update(|config| config.remember_client_connection(&ip, port))?;
     state.push.pause(window.app_handle());
-    state.network.lock().unwrap().set_config(config);
     connect_to_server_with_state(&ip, port, window.app_handle().clone(), state.inner())
 }
 
@@ -382,7 +385,6 @@ pub fn restore_saved_connection(
             .network
             .lock()
             .map_err(|_| "Network state is unavailable".to_string())?;
-        network.set_config(config.clone());
         if network.get_status() != ConnectionStatus::Disconnected || network.manual_sender_ready() {
             return Ok(());
         }
@@ -715,13 +717,7 @@ fn send_clipboard_content(
         } => network.send_image(width, height, &bytes),
         crate::clipboard::ClipboardContent::Files(paths) => {
             for path in paths {
-                let file = std::path::Path::new(&path);
-                let name = file
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .ok_or_else(|| "Invalid file name".to_string())?;
-                let contents = std::fs::read(file).map_err(|error| error.to_string())?;
-                network.send_file_data(name, &contents)?;
+                network.send_file_path(Path::new(&path))?;
             }
             Ok(())
         }

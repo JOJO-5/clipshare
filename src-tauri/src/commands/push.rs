@@ -5,9 +5,8 @@ use std::thread;
 use serde::Serialize;
 
 use crate::clipboard::{clipboard_stamp, read_current_clipboard, ClipboardStamp};
-use crate::config::{PairedReceiver, SavedTarget, SendTarget};
+use crate::config::{clipboard_limit_error, PairedReceiver, SavedTarget, SendTarget};
 use crate::network::push::{PushBatch, PushPeer, PushPeerSnapshot};
-use crate::network::MAX_MESSAGE_SIZE;
 
 use super::manual::{prepare_clipboard, record_delivery, require_manual_sender, selected_targets};
 use super::*;
@@ -108,10 +107,11 @@ impl PushState {
         let peers = Arc::clone(&run.peers);
         let error = Arc::clone(&run.error);
         let temporary_pause = Arc::clone(&run.temporary_pause);
+        let clipboard_limit = Arc::clone(&state.clipboard_limit);
         *current = Some(run);
         drop(current);
         thread::spawn(move || {
-            observe_clipboard(baseline, active, peers, suppression, app, logs, error, temporary_pause)
+            observe_clipboard(baseline, active, peers, suppression, app, logs, error, temporary_pause, clipboard_limit)
         });
         Ok(())
     }
@@ -261,6 +261,7 @@ fn observe_clipboard(
     logs: Arc<Mutex<RecentLogs>>,
     error: Arc<Mutex<Option<String>>>,
     temporary_pause: Arc<Mutex<TemporaryPause>>,
+    clipboard_limit: Arc<AtomicUsize>,
 ) {
     // Each link can take the latest copy as soon as it is ready.
     // This caps the total shared payload bytes held by links, even if several are slow.
@@ -303,7 +304,8 @@ fn observe_clipboard(
                     && !suppression.consume_if_suppressed(&content)
                     && !recipients.is_empty()
                 {
-                    match prepare_clipboard(content) {
+                    let limit = clipboard_limit.load(Ordering::Relaxed);
+                    match prepare_clipboard(content, limit) {
                         Ok(payload) => {
                             let bytes = payload
                                 .frames
@@ -326,11 +328,17 @@ fn observe_clipboard(
 
         in_flight.retain(|(batch, _)| batch.strong_count() > 0);
         let in_flight_bytes: usize = in_flight.iter().map(|(_, bytes)| bytes).sum();
+        let limit = clipboard_limit.load(Ordering::Relaxed);
+        if queued.as_ref().is_some_and(|(_, _, bytes)| *bytes > limit) {
+            queued = None;
+            *error.lock().unwrap() = Some(clipboard_limit_error(limit));
+            let _ = app.emit("push-changed", ());
+        }
         let pause_guard = temporary_pause.lock().unwrap();
         if active.load(Ordering::Acquire) && pause_guard.until.is_none() && pause_guard.skip_stamp.is_none()
             && queued
                 .as_ref()
-                .is_some_and(|(_, _, bytes)| *bytes + in_flight_bytes <= MAX_MESSAGE_SIZE)
+                .is_some_and(|(_, _, bytes)| bytes.saturating_add(in_flight_bytes) <= limit)
         {
             if let Some((payload, recipients, bytes)) = queued.take() {
                 let delivery_app = app.clone();

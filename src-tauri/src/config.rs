@@ -5,6 +5,14 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 static CONFIG_LOCK: Mutex<()> = Mutex::new(());
+pub(crate) const BYTES_PER_MB: usize = 1024 * 1024;
+pub(crate) const DEFAULT_CLIPBOARD_LIMIT: usize = 100 * BYTES_PER_MB;
+// Clipboard frames store their payload length as a u32. Settings use whole MB.
+pub(crate) const MAX_CLIPBOARD_LIMIT: usize = (u32::MAX as usize / BYTES_PER_MB) * BYTES_PER_MB;
+
+pub(crate) fn clipboard_limit_error(limit: usize) -> String {
+    format!("剪贴板内容超过 {} MB 上限，请分批发送或使用文件快传。", limit / BYTES_PER_MB)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -161,7 +169,7 @@ fn default_port() -> u16 {
     9527
 }
 fn default_max_file_size() -> u64 {
-    104857600
+    DEFAULT_CLIPBOARD_LIMIT as u64
 }
 fn default_language() -> String {
     "zh-CN".to_string()
@@ -180,7 +188,7 @@ impl Default for AppConfig {
             port: 9527,
             target_ip: String::new(),
             target_port: 9527,
-            max_file_size: 104857600,
+            max_file_size: default_max_file_size(),
             language: "zh-CN".to_string(),
             wechat_enabled: true,
             wechat_preview_limit: 40,
@@ -211,6 +219,16 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    pub(crate) fn clipboard_limit(&self) -> Result<usize, String> {
+        if self.max_file_size < BYTES_PER_MB as u64
+            || self.max_file_size > MAX_CLIPBOARD_LIMIT as u64
+            || self.max_file_size % BYTES_PER_MB as u64 != 0
+        {
+            return Err(format!("剪贴板同步上限必须为 1–{} MB 的整数。更大的文件请使用文件快传。", MAX_CLIPBOARD_LIMIT / BYTES_PER_MB));
+        }
+        Ok(self.max_file_size as usize)
+    }
+
     pub(crate) fn for_frontend(mut self) -> Self {
         self.discovery_id = None;
         self.paired_receivers.clear();
@@ -348,10 +366,14 @@ impl AppConfig {
     }
 
     fn read_from_disk() -> Self {
-        fs::read_to_string(Self::config_path())
+        let mut config: Self = fs::read_to_string(Self::config_path())
             .ok()
             .and_then(|content| serde_json::from_str(&content).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        if config.clipboard_limit().is_err() {
+            config.max_file_size = default_max_file_size();
+        }
+        config
     }
 
     fn write_to_disk(&self, path: &Path) -> Result<(), String> {
@@ -371,6 +393,18 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn clipboard_limit_preserves_the_default_and_validates_saved_megabytes() {
+        let legacy: AppConfig = serde_json::from_str("{}").unwrap();
+        assert_eq!(legacy.clipboard_limit().unwrap(), DEFAULT_CLIPBOARD_LIMIT);
+        let config = AppConfig { max_file_size: (1024 * BYTES_PER_MB) as u64, ..legacy };
+        let loaded: AppConfig = serde_json::from_str(&serde_json::to_string(&config).unwrap()).unwrap();
+        assert_eq!(loaded.clipboard_limit().unwrap(), 1024 * BYTES_PER_MB);
+        for invalid in [0, (BYTES_PER_MB + 1) as u64, MAX_CLIPBOARD_LIMIT as u64 + BYTES_PER_MB as u64] {
+            assert!(AppConfig { max_file_size: invalid, ..loaded.clone() }.clipboard_limit().is_err());
+        }
+    }
 
     #[test]
     fn an_inbox_shortcut_override_survives_a_config_round_trip() {

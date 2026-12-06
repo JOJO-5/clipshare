@@ -10,6 +10,7 @@ pub mod network;
 mod nearby;
 pub mod protocol;
 mod quick_transfer;
+mod quick_popup;
 mod tray;
 mod updates;
 pub mod wechat;
@@ -71,6 +72,8 @@ pub fn run() {
             nearby::pairing::create_pairing_code,
             nearby::pairing::pair_nearby_receiver,
             quick_transfer::get_quick_transfer,
+            quick_popup::dismiss_quick_popup,
+            quick_transfer::mark_quick_receipt_seen,
             quick_transfer::set_quick_receiving,
             quick_transfer::decide_quick_transfer,
             quick_transfer::send_quick_files,
@@ -98,6 +101,8 @@ pub fn run() {
             commands::received::inbox::get_clipboard_inbox,
             commands::received::inbox::copy_clipboard_inbox_item,
             commands::received::inbox::delete_clipboard_inbox_item,
+            commands::received::inbox::restore_clipboard_inbox_item,
+            commands::received::inbox::preview_clipboard_inbox_item,
             commands::received::inbox::toggle_clipboard_inbox_pin,
             commands::received::inbox::set_clipboard_inbox_auto_copy,
             commands::received::inbox::reveal_clipboard_inbox_file,
@@ -145,7 +150,7 @@ pub fn run() {
             let menu = tray::menu(app.handle())?;
 
             // Load icon
-            let icon = tray::icon(false)?;
+            let icon = tray::icon(None)?;
 
             // Create tray icon
             let _tray = TrayIconBuilder::with_id(tray::ID)
@@ -159,7 +164,7 @@ pub fn run() {
                 .on_tray_icon_event(|tray, event| {
                     if let tauri::tray::TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
                         let app = tray.app_handle();
-                        if app.state::<quick_transfer::QuickTransferState>().pending().is_some() {
+                        if app.state::<quick_transfer::QuickTransferState>().tray_status().is_some() {
                             tray::show_quick_transfer(app);
                         } else {
                             tray::show(app);
@@ -176,6 +181,10 @@ pub fn run() {
             }
             if let Err(error) = inbox_window::setup(app.handle()) {
                 log::warn!("Clipboard inbox window unavailable: {error}");
+            }
+            #[cfg(windows)]
+            if let Err(error) = quick_popup::setup(app.handle()) {
+                log::warn!("Quick transfer popup unavailable: {error}");
             }
 
             let state = app.state::<AppState>();
@@ -199,6 +208,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            if window.label() == quick_popup::LABEL {
+                if let WindowEvent::CloseRequested { api, .. } = event {
+                    api.prevent_close();
+                    quick_popup::hide(window.app_handle());
+                }
+                return;
+            }
+            if window.label() == "main" && matches!(event, WindowEvent::Focused(true)) {
+                quick_popup::hide(window.app_handle());
+            }
             if window.label() == inbox_window::LABEL {
                 match event {
                     WindowEvent::CloseRequested { api, .. } => {

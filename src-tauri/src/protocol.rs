@@ -107,14 +107,20 @@ pub fn encode_file(filename: &str, contents: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 pub fn decode_file(payload: &[u8]) -> Result<(String, Vec<u8>), String> {
+    let (name, contents) = decode_file_parts(payload)?;
+    Ok((name.to_owned(), contents.to_vec()))
+}
+
+pub(crate) fn decode_file_parts(payload: &[u8]) -> Result<(&str, &[u8]), String> {
     let separator = payload.iter().position(|byte| *byte == 0).ok_or_else(|| "File metadata is incomplete".to_string())?;
     let metadata_end = separator.checked_add(9).ok_or_else(|| "File metadata is invalid".to_string())?;
-    let metadata = FileMetadata::from_slice(payload).ok_or_else(|| "File metadata is invalid".to_string())?;
+    let name = std::str::from_utf8(&payload[..separator]).map_err(|_| "File metadata is invalid".to_string())?;
     let contents = payload.get(metadata_end..).ok_or_else(|| "File payload is incomplete".to_string())?;
-    if metadata.file_size != contents.len() as u64 {
+    let size = u64::from_be_bytes(payload[separator + 1..metadata_end].try_into().unwrap());
+    if size != contents.len() as u64 {
         return Err("File payload size does not match metadata".to_string());
     }
-    Ok((metadata.filename, contents.to_vec()))
+    Ok((name, contents))
 }
 
 pub fn encode_image(width: usize, height: usize, bytes: &[u8]) -> Result<Vec<u8>, String> {

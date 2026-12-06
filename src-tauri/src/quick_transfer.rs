@@ -82,6 +82,14 @@ enum ReceivePhase {
     Interrupted,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuickTrayStatus {
+    Pending,
+    Receiving,
+    Complete,
+    NeedsAttention,
+}
+
 #[derive(Clone, Serialize)]
 pub(crate) struct IncomingTransfer {
     id: u64,
@@ -95,6 +103,7 @@ pub(crate) struct IncomingTransfer {
     completed_files: usize,
     failed_files: usize,
     can_reveal: bool,
+    unread: bool,
 }
 
 struct Incoming {
@@ -103,12 +112,44 @@ struct Incoming {
     saved_path: Option<PathBuf>,
 }
 
+impl Incoming {
+    fn finish(&mut self, phase: ReceivePhase) {
+        self.view.phase = phase;
+        self.view.unread = matches!(phase, ReceivePhase::Complete | ReceivePhase::Failed | ReceivePhase::Interrupted);
+    }
+
+    fn tray_status(&self) -> Option<QuickTrayStatus> {
+        match self.view.phase {
+            ReceivePhase::Waiting if self.decision.is_some() => Some(QuickTrayStatus::Pending),
+            ReceivePhase::Receiving => Some(QuickTrayStatus::Receiving),
+            ReceivePhase::Complete if self.view.unread => Some(QuickTrayStatus::Complete),
+            ReceivePhase::Failed | ReceivePhase::Interrupted if self.view.unread => Some(QuickTrayStatus::NeedsAttention),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Default)]
 struct ReceiverState {
     claimed: AtomicBool,
     next_id: AtomicU64,
     incoming: Mutex<Option<Incoming>>,
     resumable: Mutex<resume::Sessions>,
+}
+
+impl ReceiverState {
+    fn tray_status(&self) -> Option<QuickTrayStatus> {
+        self.incoming.lock().unwrap().as_ref().and_then(Incoming::tray_status)
+    }
+
+    fn mark_seen(&self, id: u64) -> bool {
+        let mut incoming = self.incoming.lock().unwrap();
+        if let Some(request) = incoming.as_mut().filter(|request| request.view.id == id && request.view.unread) {
+            request.view.unread = false;
+            return true;
+        }
+        false
+    }
 }
 
 struct Listener {
@@ -146,10 +187,21 @@ impl QuickTransferState {
         self.listener.lock().unwrap().is_some()
     }
 
+    #[cfg(windows)]
     pub(crate) fn pending(&self) -> Option<u64> {
         self.receiver.incoming.lock().unwrap().as_ref()
             .filter(|request| request.decision.is_some())
             .map(|request| request.view.id)
+    }
+
+    pub(crate) fn tray_status(&self) -> Option<QuickTrayStatus> {
+        self.receiver.tray_status()
+    }
+
+    #[cfg(all(windows, not(feature = "win7-compat")))]
+    pub(crate) fn has_tray_alert(&self, id: u64) -> bool {
+        self.receiver.incoming.lock().unwrap().as_ref()
+            .is_some_and(|request| request.view.id == id && request.tray_status().is_some())
     }
 
     fn snapshot(&self) -> QuickSnapshot {
@@ -213,6 +265,19 @@ fn download_folder() -> PathBuf {
 #[command]
 pub(crate) fn get_quick_transfer(state: State<'_, QuickTransferState>) -> QuickSnapshot {
     state.snapshot()
+}
+
+#[command]
+pub(crate) fn mark_quick_receipt_seen(id: u64, window: tauri::WebviewWindow, state: State<'_, QuickTransferState>) {
+    if window.label() == "main"
+        && window.is_visible().unwrap_or(false)
+        && !window.is_minimized().unwrap_or(true)
+        && window.is_focused().unwrap_or(false)
+        && state.receiver.mark_seen(id)
+    {
+        crate::tray::refresh_quick_alert(window.app_handle());
+        changed(window.app_handle());
+    }
 }
 
 #[cfg(windows)]
@@ -781,15 +846,16 @@ fn receive_file(
                 completed_files,
                 failed_files,
                 can_reveal: saved_path.is_some(),
+                unread: false,
             },
             decision: (!resumed).then_some(decide),
             saved_path,
         });
     }
     changed(app);
+    crate::tray::refresh_quick_alert(app);
+    #[cfg(windows)]
     if !resumed {
-        crate::tray::refresh_quick_alert(app);
-        #[cfg(windows)]
         crate::tray::notify_quick_request(app, id);
     }
 
@@ -814,16 +880,16 @@ fn receive_file(
         request.decision = None;
         match &outcome {
             Ok(Some(saved)) => {
-                request.view.phase = ReceivePhase::Complete;
+                request.finish(ReceivePhase::Complete);
                 request.saved_path = Some(saved.clone());
                 request.view.can_reveal = true;
                 if let Some(name) = saved.file_name().and_then(|item| item.to_str()).filter(|_| file.batch.is_none()) {
                     request.view.file.name = name.to_owned();
                 }
             }
-            Ok(None) => request.view.phase = ReceivePhase::Declined,
+            Ok(None) => request.finish(ReceivePhase::Declined),
             Err(detail) => {
-                request.view.phase = ReceivePhase::Failed;
+                request.finish(ReceivePhase::Failed);
                 request.view.detail = Some(detail.clone());
             }
         }
@@ -855,10 +921,11 @@ fn receive_resumable(
         Err(error) => {
             let _ = stream.write_all(&[0]);
             if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
-                request.view.phase = ReceivePhase::Failed;
+                request.finish(ReceivePhase::Failed);
                 request.view.detail = Some(format!("无法打开接收目录。{error}"));
             }
             changed(app);
+            crate::tray::refresh_quick_alert(app);
             return None;
         }
     };
@@ -880,7 +947,7 @@ fn receive_resumable(
     if let Some(request) = receiver.incoming.lock().unwrap().as_mut() {
         request.saved_path = saved.clone();
         request.view.can_reveal = saved.is_some();
-        request.view.phase = if complete { ReceivePhase::Complete } else { ReceivePhase::Interrupted };
+        request.finish(if complete { ReceivePhase::Complete } else { ReceivePhase::Interrupted });
         request.view.detail = if complete { None } else {
             match result {
                 Ok(()) => Some("有文件尚未保存，等待发送方继续或重试。".into()),
@@ -904,6 +971,7 @@ fn receive_resumable(
     };
     receiver.resumable.lock().unwrap().store(peer, session);
     changed(app);
+    crate::tray::refresh_quick_alert(app);
     entry
 }
 
@@ -1322,6 +1390,36 @@ mod tests {
     };
 
     #[test]
+    fn tray_keeps_the_latest_receipt_until_that_result_is_seen() {
+        let receiver = ReceiverState::default();
+        let (decide, _decision) = mpsc::sync_channel(1);
+        let mut incoming = Incoming {
+            view: IncomingTransfer {
+                id: 7, peer: "127.0.0.1".into(),
+                file: TransferSummary::single(&Offer { name: "report.txt".into(), bytes: 5 }),
+                received: 0, phase: ReceivePhase::Waiting, detail: None, file_progress: None,
+                completed_files: 0, failed_files: 0, can_reveal: false, unread: false,
+            },
+            decision: Some(decide),
+            saved_path: None,
+        };
+        assert!(incoming.tray_status() == Some(QuickTrayStatus::Pending));
+        incoming.decision = None;
+        incoming.view.phase = ReceivePhase::Receiving;
+        assert!(incoming.tray_status() == Some(QuickTrayStatus::Receiving));
+        incoming.finish(ReceivePhase::Failed);
+        assert!(incoming.tray_status() == Some(QuickTrayStatus::NeedsAttention));
+        *receiver.incoming.lock().unwrap() = Some(incoming);
+        assert!(!receiver.mark_seen(6));
+        assert!(receiver.tray_status() == Some(QuickTrayStatus::NeedsAttention));
+        assert!(receiver.mark_seen(7));
+        assert!(receiver.tray_status().is_none());
+        let mut incoming = receiver.incoming.lock().unwrap();
+        incoming.as_mut().unwrap().finish(ReceivePhase::Complete);
+        assert!(incoming.as_ref().unwrap().tray_status() == Some(QuickTrayStatus::Complete));
+    }
+
+    #[test]
     fn receive_folder_uses_saved_path_and_legacy_default() {
         let custom = tempfile::tempdir().unwrap();
         let mut config: AppConfig = serde_json::from_str("{}").unwrap();
@@ -1414,7 +1512,7 @@ mod tests {
 
     #[test]
     fn streams_more_than_the_clipboard_limit_with_a_fixed_buffer() {
-        let size = crate::network::MAX_MESSAGE_SIZE as u64 + 31;
+        let size = crate::config::DEFAULT_CLIPBOARD_LIMIT as u64 + 31;
         let mut received = 0;
         copy_exact_bytes(&mut io::repeat(42), &mut io::sink(), size, |bytes| {
             received = bytes;
@@ -1429,7 +1527,7 @@ mod tests {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
         let path = source.path().join("large.bin");
-        let size = crate::network::MAX_MESSAGE_SIZE as u64 + 31;
+        let size = crate::config::DEFAULT_CLIPBOARD_LIMIT as u64 + 31;
         let markers = [
             (0, b"start".as_slice()),
             (1024 * 1024 - 2, b"boundary".as_slice()),

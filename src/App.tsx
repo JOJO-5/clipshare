@@ -93,6 +93,8 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
   const updates = useUpdates()
   const quickTransfer = useQuickTransfer()
   const [activeTab, setActiveTab] = useState('config')
+  const [dismissedQuickRequest, setDismissedQuickRequest] = useState<number>()
+  const [settingsDirty, setSettingsDirty] = useState(false)
   const [config, setConfig] = useState<Config | null>(null)
   const [configError, setConfigError] = useState('')
   const [connection, setConnection] = useState<ConnectionSnapshot | null>(null)
@@ -118,7 +120,10 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
   useEffect(() => {
     let disposed = false
     let stop: (() => void) | undefined
-    void listen('quick-transfer-focus', () => setActiveTab('quick-transfer')).then(unlisten => {
+    void listen('quick-transfer-focus', () => {
+      setActiveTab('quick-transfer')
+      setDismissedQuickRequest(undefined)
+    }).then(unlisten => {
       if (disposed) unlisten()
       else stop = unlisten
     }).catch(() => undefined)
@@ -398,7 +403,11 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
   return (
     <div className="app-shell">
       {notificationContextHolder}
-      <QuickTransferRequest incoming={quickTransfer.state.incoming} />
+      <QuickTransferRequest
+        incoming={quickTransfer.state.incoming}
+        open={quickTransfer.state.incoming?.phase === 'waiting' && quickTransfer.state.incoming.id !== dismissedQuickRequest}
+        onDismiss={() => setDismissedQuickRequest(quickTransfer.state.incoming?.id)}
+      />
       <Modal
         open={selectedWeChat !== null}
         title={selectedWeChat ? `微信消息 · ${selectedWeChat.sender}` : '微信消息'}
@@ -447,22 +456,26 @@ function App({ lightMode, onToggleTheme }: { lightMode: boolean; onToggleTheme: 
             },
             {
               key: 'quick-transfer', label: '快传', icon: <RocketOutlined aria-hidden="true" />,
-              children: <QuickTransferPanel transfer={quickTransfer} active={activeTab === 'quick-transfer'} />,
+              children: <QuickTransferPanel transfer={quickTransfer} active={activeTab === 'quick-transfer'}
+                onOpenRequest={() => setDismissedQuickRequest(undefined)} />,
             },
             { key: 'log', label: '传输记录', icon: <SwapOutlined aria-hidden="true" />, children: <LogPanel logs={logs} onClear={clearLogs} canRetry={connection?.endpoint?.role === 'sender' && !push.state.active} /> },
             {
               key: 'settings',
+              className: 'settings-tab',
               label: (
                 <>
                   设置
-                  {updates.available && <span className="update-indicator">有新版</span>}
+                  {settingsDirty ? <span className="update-indicator settings-unsaved">待保存</span>
+                    : updates.available && <span className="update-indicator">有新版</span>}
                 </>
               ),
               icon: <SettingOutlined aria-hidden="true" />,
               children: (
                 <>
                   <UpdatePanel updates={updates} />
-                  {config ? <SettingsPanel config={config} onChange={updateConfig} /> : configPlaceholder}
+                  {config ? <SettingsPanel config={config} onChange={updateConfig} dirty={settingsDirty}
+                    onDirtyChange={setSettingsDirty} onOpenQuickTransfer={() => setActiveTab('quick-transfer')} /> : configPlaceholder}
                 </>
               ),
             },
