@@ -3,13 +3,14 @@ use std::path::PathBuf;
 use serde::Serialize;
 use tauri::command;
 
-use crate::config::{AppConfig, SavedTarget, SendTarget, MAX_SEND_TARGETS};
+use crate::config::{AppConfig, QuickAutoSender, SavedTarget, SendTarget, MAX_SEND_TARGETS};
 
 #[derive(Serialize)]
 pub(crate) struct QuickPreferences {
     directory: PathBuf,
     custom_directory: bool,
     favorites: Vec<SavedTarget>,
+    auto_senders: Vec<QuickAutoSender>,
     menu_error: Option<String>,
 }
 
@@ -19,9 +20,20 @@ impl From<AppConfig> for QuickPreferences {
             directory: receive_directory(&config),
             custom_directory: config.quick_receive_directory.is_some(),
             favorites: config.quick_favorites,
+            auto_senders: config.quick_auto_senders,
             menu_error: None,
         }
     }
+}
+
+#[command]
+pub(crate) async fn remove_quick_auto_sender(key_id: [u8; 16]) -> Result<QuickPreferences, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        AppConfig::update(|config| {
+            config.quick_auto_senders.retain(|sender| sender.key_id != key_id);
+            Ok(())
+        }).map(Into::into)
+    }).await.map_err(|error| error.to_string())?
 }
 
 pub(super) fn default_directory() -> PathBuf {

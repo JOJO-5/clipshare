@@ -1,10 +1,11 @@
+import { FileGlyph, GlassFolder } from './TransferArt'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { getCurrentWebview } from '@tauri-apps/api/webview'
-import { Button, Input, Modal, Switch } from 'antd'
+import { Button, Input, Modal, Switch, message } from 'antd'
 import {
   CheckOutlined, ClockCircleOutlined, CloseOutlined, FileAddOutlined, FolderOpenOutlined,
-  InboxOutlined, SearchOutlined, SendOutlined,
+  InboxOutlined, SettingOutlined, StarFilled, DesktopOutlined, SearchOutlined, SendOutlined,
 } from '@ant-design/icons'
 import { displayAddress, errorText, parseAddress } from '../connection'
 import { useNearby } from '../nearby'
@@ -18,7 +19,7 @@ import {
 
 type Transfer = ReturnType<typeof useQuickTransfer>
 type OutgoingTransfer = {
-  phase: 'starting' | 'reconnecting' | 'interrupted' | RadarTransferPhase
+  phase: 'starting' | 'reconnecting' | RadarTransferPhase
   progress?: QuickProgress
   files: Record<number, QuickFile>
   retryId?: number[]
@@ -178,6 +179,12 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
   const [favoriteName, setFavoriteName] = useState<string>()
   const [directoryInput, setDirectoryInput] = useState<string>()
   const [copiedPathId, setCopiedPathId] = useState<number>()
+  const [trustSender, setTrustSender] = useState<{ receiptId: number; name: string }>()
+  const [panel, setPanel] = useState<'receive' | 'address'>()
+  const [draftAddress, setDraftAddress] = useState('')
+  const draftTarget = parseAddress(draftAddress, QUICK_PORT)
+  const draftFavorite = draftTarget && preferences?.favorites.find(item => displayAddress(item) === displayAddress(draftTarget))
+  const [toast, toastContext] = message.useMessage()
   const receiptRef = useRef<HTMLElement>(null)
   const appliedDraft = useRef<number>()
   const { scan } = nearby
@@ -239,6 +246,17 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
     savePreference(async () => {
       const result = await invoke<QuickPreferences>('set_quick_favorite', { target: item, name })
       setFavoriteName(undefined)
+      if (name === null) {
+        const removed = preferences?.favorites.find(device => displayAddress(device) === displayAddress(item))
+        if (removed) {
+          const key = displayAddress(item)
+          void toast.open({ key, duration: 6, content: <>已移除 {removed.name}
+            <Button type="link" size="small" onClick={() => {
+              toast.destroy(key)
+              void saveFavorite(removed, removed.name)
+            }}>撤销</Button></> })
+        }
+      }
       return result
     })
 
@@ -419,6 +437,9 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
     }
   }
   const incoming = state.incoming
+  const verifiedSender = incoming?.verified_sender?.join(',')
+  const autoSenders = preferences?.auto_senders ?? []
+  const alreadyTrusted = autoSenders.some(device => device.key_id.join(',') === verifiedSender)
   const receiptId = incoming?.id
   const receiptUnread = incoming?.unread
   useEffect(() => {
@@ -465,6 +486,21 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
 
   return (
     <section className="quick-panel" aria-label="文件快传">
+      <Modal centered open={Boolean(trustSender)} title="自动接收此设备的快传" okText="开启自动接收" cancelText="取消"
+        confirmLoading={savingPreference} okButtonProps={{ disabled: !trustSender?.name.trim() }}
+        onCancel={() => { if (!savingPreference) setTrustSender(undefined) }} onOk={() => {
+          if (!trustSender) return
+          void savePreference(async () => {
+            const updated = await invoke<QuickPreferences>('trust_quick_sender', trustSender)
+            setTrustSender(undefined)
+            return updated
+          })
+        }}>
+        <p className="hint">该已配对设备发来的快传将直接保存到接收目录。你可以在「接收设置」随时关闭。</p>
+        <Input aria-label="自动接收设备名称" maxLength={48} value={trustSender?.name} disabled={savingPreference}
+          onChange={event => setTrustSender(current => current && { ...current, name: event.target.value })} />
+        {error && <p className="action-error" role="alert">{error}</p>}
+      </Modal>
       <header className="quick-heading quick-toolbar">
         <div>
           <h2>文件快传</h2>
@@ -472,6 +508,7 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
         <div className="quick-toolbar-actions">
           {incoming?.phase === 'waiting' && <Button size="small" type="primary" onClick={onOpenRequest}>待确认请求</Button>}
           <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />} onClick={openFolder}>接收目录</Button>
+          <Button size="small" icon={<SettingOutlined />} aria-label="接收设置" title="接收设置" onClick={() => setPanel('receive')} />
           <div className="quick-receive-toggle" data-enabled={state.receiving}>
             <label htmlFor="quick-receive-toggle">{state.receiving ? '接收已开启' : '接收已关闭'}</label>
             <Switch id="quick-receive-toggle" size="small" aria-label="快传接收" checked={state.receiving}
@@ -480,9 +517,108 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
         </div>
       </header>
 
-      <div className="quick-scroll">
-      {incoming && incoming.phase !== 'waiting' && <section className="quick-card quick-receipt" ref={receiptRef} aria-label="最近快传接收结果">
+      {toastContext}
+      <Modal open={!!panel} destroyOnHidden title={panel === 'receive' ? '接收设置' : '设备与地址'}
+        onCancel={() => setPanel(undefined)} footer={null} centered>
+        {panel === 'receive' ?
+      <section className="quick-card quick-receiving" aria-label="接收选项">
+        <p className="hint">接收状态会在重启后恢复。可在右下角提醒或托盘处理新请求。</p>
+        <div className="quick-receipt">
+          <strong>自动接收设备</strong>
+          {!autoSenders.length && <p className="hint">先在设备连接页完成配对。手动收完一次快传后，可在接收结果中开启自动接收。</p>}
+          {autoSenders.map(device => <div className="quick-preference-actions" key={device.key_id.join(',')}>
+            <span>{device.name}</span>
+            <Button size="small" disabled={savingPreference} aria-label={`关闭 ${device.name} 的自动接收`}
+              onClick={() => void savePreference(() => invoke<QuickPreferences>('remove_quick_auto_sender', { keyId: device.key_id }))}>
+              关闭自动接收
+            </Button>
+          </div>)}
+        </div>
+        {preferences && <div className="quick-receipt">
+          <strong>接收目录</strong>
+          <p className="hint quick-filename">{preferences.directory}</p>
+          <div className="quick-preference-actions">
+            <Button size="small" disabled={savingPreference} onClick={chooseDirectory}>更改接收目录</Button>
+            {preferences.custom_directory && <Button size="small" disabled={savingPreference} onClick={() =>
+              void savePreference(() => invoke<QuickPreferences>('set_quick_receive_directory', { path: null }))}>恢复默认</Button>}
+          </div>
+          {directoryInput !== undefined && <div className="quick-preference-actions">
+            <Input aria-label="新的接收目录" value={directoryInput} disabled={savingPreference}
+              onChange={event => setDirectoryInput(event.target.value)} />
+            <Button size="small" disabled={!directoryInput.trim() || savingPreference} onClick={() => void savePreference(async () => {
+              const updated = await invoke<QuickPreferences>('set_quick_receive_directory', { path: directoryInput.trim() })
+              setDirectoryInput(undefined)
+              return updated
+            })}>保存目录</Button>
+            <Button size="small" disabled={savingPreference} onClick={() => setDirectoryInput(undefined)}>取消</Button>
+          </div>}
+        </div>}
+        {state.receiving && receiveAddresses.length > 0 && (
+          <p className="hint">本机快传地址 {receiveAddresses.map(ip => `${ip}:${QUICK_PORT}`).join(' · ')}</p>
+        )}
+      </section>
+        : <div className="quick-card quick-address-options">
+          <NearbyDeviceList count={devices.length}>
+            {devices.map(device => {
+              const target = device.ip + ':' + device.quick_port
+              return <NearbyDeviceCard key={target} name={device.name.trim() || 'ClipShare'} address={target}
+                selected={selectedAddress === target} disabled={sending} onChoose={() => { selectAddress(target, device.name.trim() || 'ClipShare'); setPanel(undefined) }} />
+            })}
+          </NearbyDeviceList>
+          <label htmlFor="quick-address">快传地址</label>
+          <Input id="quick-address" value={draftAddress} placeholder="例如 192.168.1.42:9528"
+            readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => { setDraftAddress(event.target.value); setFavoriteName(undefined) }} />
+          <RemoteDiscovery nearby={nearby} disabled={sending} />
+          {preferences && draftTarget && favoriteName === undefined && <Button size="small" disabled={sending || savingPreference}
+            onClick={() => setFavoriteName(draftFavorite?.name || (displayAddress(draftTarget) === selectedAddress && selectedName) || displayAddress(draftTarget))}>
+            {draftFavorite ? '修改常用设备名称' : '设为常用设备'}
+          </Button>}
+          {draftTarget && favoriteName !== undefined && <div className="quick-preference-actions">
+            <Input aria-label="常用设备名称" value={favoriteName} maxLength={48}
+              onChange={event => setFavoriteName(event.target.value)} disabled={savingPreference} />
+            <Button size="small" disabled={!favoriteName.trim() || sending || savingPreference}
+              onClick={() => void saveFavorite(draftTarget, favoriteName)}>保存设备</Button>
+            <Button size="small" disabled={savingPreference} onClick={() => setFavoriteName(undefined)}>取消</Button>
+          </div>}
+
+          <Button type="primary" disabled={!draftTarget || sending} onClick={() => { selectAddress(draftAddress); setPanel(undefined) }}>使用此地址</Button>
+        </div>}
+        {error && <p className="action-error" role="alert">{error}</p>}
+      </Modal>
+      <div className="quick-scroll" data-received={incoming?.phase === 'complete'}>
+      {(!!preferences?.favorites.length || (recentAddress && selectedAddress !== recentAddress)) && <div className="quick-favorites">
+        {!!preferences?.favorites.length && <>
+            <strong><StarFilled /> 常用设备</strong>
+            {preferences.favorites.map(device => <div className="quick-preference-actions" key={displayAddress(device)}>
+              <Button size="small" icon={<DesktopOutlined />} title={displayAddress(device)} aria-pressed={displayAddress(device) === selectedAddress}
+                disabled={sending} onClick={() => selectAddress(displayAddress(device), device.name)}>
+                {device.name}
+              </Button>
+              <Button size="small" type="text" aria-label={`移除常用设备 ${device.name}`}
+                disabled={savingPreference} onClick={() => void saveFavorite(device, null)} title="移除常用设备"><CloseOutlined /></Button>
+            </div>)}
+        </>}
+          {recentAddress && selectedAddress !== recentAddress && (
+            <Button size="small" disabled={sending} onClick={() => selectAddress(recentAddress)}>
+              最近目标 · {recentAddress}
+            </Button>
+          )}
+      </div>}
+
+      {incoming && incoming.phase !== 'waiting' && <section className="quick-card quick-receipt" data-complete={incoming.phase === 'complete'} ref={receiptRef} aria-label="最近快传接收结果">
+        {incoming.phase === 'complete' ? <div className="receipt-summary">
+          <FileGlyph name={incoming.file.name} folder={!!incoming.file.batch} />
+          <div className="receipt-copy">
+            <strong className="quick-filename" title={incoming.file.name}>{incoming.file.name}</strong>
+            <span className="hint" role="status"><CheckOutlined /> {incoming.auto_received ? '已自动接收' : '接收成功'} · {incoming.peer} · {fileSize(incoming.file.bytes)}
+              {incoming.file.batch && ' · ' + incoming.completed_files + ' 个文件'}</span>
+          </div>
+          {incoming.can_reveal && <Button type="primary" size="small" onClick={() =>
+            void receiptAction(incoming.file.batch ? 'reveal_quick_file' : 'open_quick_file', incoming.id)}>
+            {incoming.file.batch ? '打开批次目录' : '打开文件'}</Button>}
+        </div> : <>
         <strong className="quick-filename">{incoming.file.name}</strong>
+        {incoming.auto_received && <p className="hint">由 {incoming.peer} 发来 · 自动接收</p>}
         {incoming.file.batch && <p className="hint">
           {incoming.file.batch.files} 个文件 · {incoming.file.batch.directories} 个文件夹
         </p>}
@@ -498,28 +634,38 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
           当前文件 {incoming.file_progress.name} · {fileSize(incoming.file_progress.done)} / {fileSize(incoming.file_progress.total)}
         </p>}
         {incoming.phase === 'interrupted' && <p className="hint" role="status">{incoming.detail || '等待发送方继续传输'}</p>}
-        {incoming.phase === 'complete' && <TransferFeedback label="接收成功" phase="complete" detail="文件已保存到接收目录" />}
+        </>}
         {incoming.can_reveal && incoming.phase !== 'receiving' &&
-          <div className="quick-preference-actions">
-            {!incoming.file.batch && <Button size="small" onClick={() => void receiptAction('open_quick_file', incoming.id)}>打开文件</Button>}
-            <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />}
+          <details key={incoming.id} className="quick-secondary receipt-more" open={incoming.phase !== 'complete'}>
+            <summary>{verifiedSender && !alreadyTrusted && incoming.phase === 'complete' ? '更多操作 · 可开启自动接收' : '更多操作'}</summary>
+            <div className="quick-preference-actions">
+            {incoming.phase !== 'complete' && !incoming.file.batch && <Button size="small" onClick={() => void receiptAction('open_quick_file', incoming.id)}>打开文件</Button>}
+            {(!incoming.file.batch || incoming.phase !== 'complete') && <Button size="small" icon={<FolderOpenOutlined aria-hidden="true" />}
               onClick={() => void receiptAction('reveal_quick_file', incoming.id)}>
               {incoming.file.batch ? '打开批次目录' : '在文件夹中显示'}
-            </Button>
+            </Button>}
             <Button size="small" onClick={() => void receiptAction('copy_quick_path', incoming.id)}>复制路径</Button>
+            {incoming.phase === 'complete' && verifiedSender && !alreadyTrusted &&
+              <Button size="small" disabled={savingPreference} onClick={() => {
+                setError('')
+                setTrustSender({ receiptId: incoming.id, name: incoming.peer })
+              }}>
+                以后自动接收此设备
+              </Button>}
             {copiedPathId === incoming.id && <span className="hint" role="status">已复制路径</span>}
-          </div>
+            </div>
+          </details>
         }
         {incoming.phase === 'declined' && <p className="hint" role="status">已拒绝接收</p>}
         {incoming.phase === 'failed' && <p className="action-error" role="alert">{incoming.detail ?? '接收失败'}</p>}
       </section>}
 
       <div className="quick-grid">
-        <section className="quick-card" aria-labelledby="quick-file-heading">
+        <section className="quick-card" data-active={!!outgoing} aria-labelledby="quick-file-heading">
           <h3 id="quick-file-heading">发送文件</h3>
-          <div className="quick-drop" data-dragging={dragging}>
-            <InboxOutlined aria-hidden="true" />
-            <span>{paths.length ? '继续拖入文件或文件夹' : '拖入文件或文件夹'}</span>
+          <div className="quick-drop" data-dragging={dragging} data-compact={!!selection.length || !!outgoing}>
+            <GlassFolder />
+            <span>{dragging ? '松开即可添加' : paths.length ? '继续拖入文件或文件夹' : '拖入文件或文件夹'}</span>
           </div>
           {state.explorer && <div className="quick-pickers">
             <Button size="small" icon={<FileAddOutlined aria-hidden="true" />} disabled={sending || picking}
@@ -540,7 +686,7 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
             <ul className="quick-selection" aria-label="待发送项目">
               {paths.map(path => (
                 <li key={path}>
-                  <span title={path}>{itemName(path)}</span>
+                  <span title={path}><FileGlyph name={itemName(path)} /> {itemName(path)}</span>
                   <Button type="text" size="small" icon={<CloseOutlined aria-hidden="true" />} disabled={sending}
                     aria-label={`移除 ${itemName(path)}`} onClick={() => {
                       setPaths(current => current.filter(item => item !== path))
@@ -584,7 +730,7 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
                   ? '正在校验续传位置' : sendLabel[outgoing.phase]}
                 phase={outgoing.phase === 'complete' ? 'complete' : outgoing.phase === 'transferring' ? 'moving' : 'pending'}
                 detail={outgoing.phase === 'complete' ? `${selectedName || selectedAddress} 已保存文件` : progressDetail}
-                percent={outgoing.progress && !outgoing.progress.waiting
+                percent={outgoing.phase === 'complete' ? 100 : outgoing.progress && !outgoing.progress.waiting
                   ? progressPercent(outgoing.progress.sent, outgoing.progress.total) : undefined}
               />
               <FileDetails files={outgoing.files} retryId={outgoing.retryId} busy={sending}
@@ -595,16 +741,23 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
 
         <section className="quick-card" aria-labelledby="quick-dest-heading">
           <div className="quick-heading">
-            <h3 id="quick-dest-heading">目标设备</h3>
+            <h3 id="quick-dest-heading" tabIndex={-1}>目标设备</h3>
+            <div className="quick-preference-actions">
+            <Button size="small" onClick={() => {
+              setDraftAddress(address)
+              setFavoriteName(undefined)
+              setPanel('address')
+            }}>{devices.length > 6 ? '全部设备与地址' : '设备与地址'}</Button>
             <Button size="small" icon={<SearchOutlined aria-hidden="true" />}
-              disabled={sending || nearby.scanning} onClick={() => void scan()}>刷新附近</Button>
+              disabled={sending || nearby.scanning} onClick={() => void scan()}>刷新附近</Button></div>
           </div>
-          <NearbyScanStatus scanning={nearby.scanning} error={nearby.error} devices={devices}
+          <NearbyScanStatus percent={outgoing?.progress && progressPercent(outgoing.progress.sent, outgoing.progress.total)}
+            scanning={nearby.scanning} error={nearby.error} devices={devices}
             empty={!devices.length ? '让对方开启快传接收，或手动输入地址。' : ''}
             actionHint={selectedAddress ? `已选中 ${selectedName || selectedAddress}` : '点击圆泡选择快传目标'}
             keepSelectedVisible
             transferPhase={outgoing?.phase === 'reconnecting' ? 'waiting'
-              : outgoing?.phase === 'starting' || outgoing?.phase === 'interrupted' ? undefined : outgoing?.phase}
+              : outgoing?.phase === 'starting' ? 'waiting' : outgoing?.phase}
             getAction={device => {
               const target = `${device.ip}:${device.quick_port}`
               return {
@@ -614,91 +767,33 @@ export function QuickTransferPanel({ transfer, active, onOpenRequest }: {
                 onActivate: () => selectAddress(target, device.name.trim() || 'ClipShare'),
               }
             }} />
-          <NearbyDeviceList count={devices.length}>
-            {devices.map(device => {
-              const target = device.ip + ':' + device.quick_port
-              return <NearbyDeviceCard key={target} name={device.name.trim() || 'ClipShare'} address={target}
-                selected={selectedAddress === target} disabled={sending} onChoose={() => selectAddress(target, device.name.trim() || 'ClipShare')} />
-            })}
-          </NearbyDeviceList>
-          <label htmlFor="quick-address">快传地址</label>
-          <Input id="quick-address" value={address} placeholder="例如 192.168.1.42:9528"
-            readOnly={sending} spellCheck={false} autoComplete="off" onChange={event => selectAddress(event.target.value)} />
-          <RemoteDiscovery nearby={nearby} disabled={sending} />
-          {preferences && target && favoriteName === undefined && <Button size="small" disabled={sending || savingPreference}
-            onClick={() => setFavoriteName(selectedName || displayAddress(target))}>
-            {selectedFavorite ? '修改常用设备名称' : '设为常用设备'}
-          </Button>}
-          {target && favoriteName !== undefined && <div className="quick-preference-actions">
-            <Input aria-label="常用设备名称" value={favoriteName} maxLength={48}
-              onChange={event => setFavoriteName(event.target.value)} disabled={savingPreference} />
-            <Button size="small" disabled={!favoriteName.trim() || sending || savingPreference}
-              onClick={() => void saveFavorite(target, favoriteName)}>保存设备</Button>
-            <Button size="small" disabled={savingPreference} onClick={() => setFavoriteName(undefined)}>取消</Button>
-          </div>}
-          {!!preferences?.favorites.length && <div className="quick-favorites">
-            <strong>常用设备</strong>
-            {preferences.favorites.map(device => <div className="quick-preference-actions" key={displayAddress(device)}>
-              <Button size="small" title={displayAddress(device)} aria-pressed={displayAddress(device) === selectedAddress}
-                disabled={sending} onClick={() => selectAddress(displayAddress(device), device.name)}>
-                {device.name}
-              </Button>
-              <Button size="small" type="text" aria-label={`移除常用设备 ${device.name}`}
-                disabled={savingPreference} onClick={() => void saveFavorite(device, null)}>移除</Button>
-            </div>)}
-          </div>}
-          {recentAddress && selectedAddress !== recentAddress && (
-            <Button size="small" disabled={sending} onClick={() => selectAddress(recentAddress)}>
-              最近目标 · {recentAddress}
-            </Button>
-          )}
         </section>
       </div>
 
-      <section className="quick-card quick-receiving" aria-labelledby="quick-receive-heading">
-        <div className="quick-heading">
-          <h3 id="quick-receive-heading">接收设置</h3>
-        </div>
-        <p className="hint">接收状态会在重启后恢复。可在右下角提醒或托盘处理新请求。</p>
-        {preferences && <div className="quick-receipt">
-          <strong>接收目录</strong>
-          <p className="hint quick-filename">{preferences.directory}</p>
-          <div className="quick-preference-actions">
-            <Button size="small" disabled={savingPreference} onClick={chooseDirectory}>更改接收目录</Button>
-            {preferences.custom_directory && <Button size="small" disabled={savingPreference} onClick={() =>
-              void savePreference(() => invoke<QuickPreferences>('set_quick_receive_directory', { path: null }))}>恢复默认</Button>}
-          </div>
-          {directoryInput !== undefined && <div className="quick-preference-actions">
-            <Input aria-label="新的接收目录" value={directoryInput} disabled={savingPreference}
-              onChange={event => setDirectoryInput(event.target.value)} />
-            <Button size="small" disabled={!directoryInput.trim() || savingPreference} onClick={() => void savePreference(async () => {
-              const updated = await invoke<QuickPreferences>('set_quick_receive_directory', { path: directoryInput.trim() })
-              setDirectoryInput(undefined)
-              return updated
-            })}>保存目录</Button>
-            <Button size="small" disabled={savingPreference} onClick={() => setDirectoryInput(undefined)}>取消</Button>
-          </div>}
-        </div>}
-        {state.receiving && receiveAddresses.length > 0 && (
-          <p className="hint">本机快传地址 {receiveAddresses.map(ip => `${ip}:${QUICK_PORT}`).join(' · ')}</p>
-        )}
-      </section>
+
       </div>
 
       <footer className="quick-dock">
-        {error && <p className="action-error" role="alert">{error}</p>}
+        {error && !trustSender && <p className="action-error" role="alert">{error}</p>}
         <div className="quick-dock-row">
           <div className="quick-dock-summary" role="status">
             <strong>{outgoing ? sendLabel[outgoing.phase] : selection.length ? `已选 ${selection.length} 项` : '等待选择文件'}</strong>
-            <span title={selectedName || selectedAddress || undefined}>{selectedAddress ? `发往 ${selectedName || selectedAddress}` : '请选择目标设备'}</span>
+            <span title={selectedName || selectedAddress || undefined}>{selectedAddress ? `发往 ${selectedName || selectedAddress}` : address.trim() ? '请检查快传地址' : '请选择目标设备'}</span>
           </div>
           <div className="quick-actions">
+            {!sending && <Button className="quick-jump" size="small" onClick={() => {
+              const heading = document.getElementById('quick-dest-heading')
+              const radar = heading?.closest('section')?.querySelector('.nearby-radar-visual')
+              heading?.focus({ preventScroll: true })
+              const destination = radar ?? heading
+              destination?.scrollIntoView({ block: 'center' })
+            }}>选择设备</Button>}
             {sending && <Button onClick={() => void invoke('cancel_quick_send').catch(cause => setError(errorText(cause)))}>取消发送</Button>}
             {outgoing?.retryId && <Button disabled={sending} onClick={() => {
               if (outgoing.retryId) void send({ id: outgoing.retryId })
             }}>继续传输</Button>}
             <Button type="primary" icon={<SendOutlined aria-hidden="true" />} loading={sending}
-              disabled={!selection.length || !address.trim() || picking} onClick={() => void send()}>
+              disabled={!selection.length || !target || picking} onClick={() => void send()}>
               {selection.length > 1 ? `发送 ${selection.length} 项` : '发送文件'}
             </Button>
           </div>

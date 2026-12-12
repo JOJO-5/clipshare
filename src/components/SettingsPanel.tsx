@@ -1,3 +1,4 @@
+import { ControlOutlined, WechatOutlined, RocketOutlined } from '@ant-design/icons'
 import { useState } from 'react'
 import { Button, Form, Input, InputNumber, Switch } from 'antd'
 import { invoke } from '@tauri-apps/api/core'
@@ -80,8 +81,35 @@ export function SettingsPanel({ config, onChange, dirty, onDirtyChange, onOpenQu
     >
       <div className="settings-groups">
         <InboxSettings />
+        <section aria-labelledby="app-settings">
+          <h2 id="app-settings"><ControlOutlined /> 常规与剪贴板 <span className="settings-effect">保存后生效</span></h2>
+          <Form.Item name="minimize_to_tray" label="关闭或最小化时隐藏到托盘" valuePropName="checked">
+            <Switch />
+          </Form.Item>
+          <Form.Item name="autostart" label="登录 Windows 后自动启动到托盘" valuePropName="checked">
+            <Switch />
+          </Form.Item>
+          <Form.Item name="clipboard_limit_mb" label="剪贴板同步上限（MB）"
+            rules={[{ required: true, type: 'integer', min: 1, max: maxClipboardLimitMb,
+              message: `请输入正整数。剪贴板协议支持最高 ${maxClipboardLimitMb} MB。` }]}
+            extra={<div className="settings-transfer-limit">
+              {clipboardLimitMb > defaultClipboardLimitMb && <p className="settings-limit-warning" role="status">
+                大文件会占用更多内存，可能传输超时或拖慢后续同步。
+              </p>}
+              <p>默认 100 MB。发送端和接收端都需允许对应大小。大文件建议使用
+                <Button type="link" size="small" htmlType="button" onClick={onOpenQuickTransfer}>文件快传</Button>
+              </p>
+            </div>}>
+            <InputNumber />
+          </Form.Item>
+        </section>
+        <section className="transfer-settings">
+          <h2><RocketOutlined /> 文件快传</h2>
+          <Button onClick={onOpenQuickTransfer}>打开快传</Button>
+          <p className="hint">在快传页管理接收目录、自动接收设备与发送选项。</p>
+        </section>
         <section aria-labelledby="wechat-settings">
-          <h2 id="wechat-settings">微信消息</h2>
+          <h2 id="wechat-settings"><WechatOutlined /> 微信消息</h2>
           <Form.Item name="wechat_enabled" label={<>监听本机微信 <span className="settings-effect">立即生效</span></>}
             valuePropName="checked" extra="在运行微信的设备上开启。">
             <Switch onChange={enabled => void toggleMonitor(enabled)} />
@@ -105,30 +133,8 @@ export function SettingsPanel({ config, onChange, dirty, onDirtyChange, onOpenQu
             <Switch />
           </Form.Item>
         </section>
-        <section aria-labelledby="app-settings">
-          <h2 id="app-settings">应用行为 <span className="settings-effect">保存后生效</span></h2>
-          <Form.Item name="minimize_to_tray" label="关闭或最小化时隐藏到托盘" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-          <Form.Item name="autostart" label="登录 Windows 后自动启动到托盘" valuePropName="checked">
-            <Switch />
-          </Form.Item>
-          <Form.Item name="clipboard_limit_mb" label="剪贴板同步上限（MB）"
-            rules={[{ required: true, type: 'integer', min: 1, max: maxClipboardLimitMb,
-              message: `请输入正整数。剪贴板协议支持最高 ${maxClipboardLimitMb} MB。` }]}
-            extra={<div className="settings-transfer-limit">
-              {clipboardLimitMb > defaultClipboardLimitMb && <p className="settings-limit-warning" role="status">
-                大文件会占用更多内存，可能传输超时或拖慢后续同步。
-              </p>}
-              <p>默认 100 MB。发送端和接收端都需允许对应大小。大文件建议使用
-                <Button type="link" size="small" htmlType="button" onClick={onOpenQuickTransfer}>文件快传</Button>
-              </p>
-            </div>}>
-            <InputNumber />
-          </Form.Item>
-        </section>
       </div>
-      <div className="settings-actions">
+      <div className="settings-actions" hidden={!dirty && !notice && !error && !busy}>
         <Button htmlType="submit" type="primary" loading={busy} disabled={!dirty}>保存设置</Button>
         {error && <span role="alert" className="action-error">{error}</span>}
         <span role="status" className={dirty ? 'muted settings-unsaved' : 'muted'}>

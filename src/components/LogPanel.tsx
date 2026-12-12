@@ -1,6 +1,7 @@
-import { useEffect, useState } from 'react'
-import { Button, Modal } from 'antd'
-import { ArrowDownOutlined, ArrowUpOutlined, ExclamationOutlined, InfoOutlined, SwapOutlined } from '@ant-design/icons'
+import { GlassFolder, FileGlyph } from './TransferArt'
+import { Fragment, useEffect, useState } from 'react'
+import { Button, Dropdown, Modal } from 'antd'
+import { ArrowDownOutlined, ArrowUpOutlined, ExclamationOutlined, InfoOutlined, MoreOutlined, SwapOutlined } from '@ant-design/icons'
 import { Channel, invoke } from '@tauri-apps/api/core'
 import { displayAddress, errorText, type SendTarget } from '../connection'
 
@@ -61,6 +62,10 @@ export function LogPanel({ logs, onClear, canRetry }: {
     if (!batch.has(entry.destination)) batch.set(entry.destination, entry)
     destinations.set(entry.batch, batch)
   }
+  const today = new Date()
+  const yesterday = new Date(today)
+  yesterday.setDate(today.getDate() - 1)
+  let previousDay = ''
   const renderedBatches = new Set<string>()
   const oldestCopyId = logs.reduce((oldest, entry) => Math.max(oldest, entry.oldest_copy_id ?? 0), 0)
   const latestManual = entries.find(entry => entry.batch?.startsWith('manual-'))
@@ -155,16 +160,14 @@ export function LogPanel({ logs, onClear, canRetry }: {
       <div className="log-header">
         <h2>传输记录</h2>
         <div className="log-toolbar">
-          <Button
-            size="small"
-            aria-pressed={showDiagnostics}
-            onClick={() => setShowDiagnostics(value => !value)}
-          >
-            {showDiagnostics ? '隐藏诊断' : '显示诊断'}
-          </Button>
-          <Button size="small" disabled={!logs.length} onClick={() => void copyDiagnostics()}>
-            复制诊断摘要
-          </Button>
+          <Dropdown trigger={['click']} menu={{ items: [
+            { key: 'toggle', label: showDiagnostics ? '隐藏诊断' : '显示诊断', onClick: () => setShowDiagnostics(value => !value) },
+            { key: 'copy', label: '复制诊断摘要', disabled: !logs.length, onClick: () => void copyDiagnostics() },
+            { type: 'divider' },
+            { key: 'clear', label: '清空本次记录', danger: true, disabled: !logs.length, onClick: () => void clear() },
+          ] }}>
+            <Button icon={<MoreOutlined />}>{showDiagnostics ? '诊断已开启' : '更多'}</Button>
+          </Dropdown>
         </div>
       </div>
       {error && <p role="alert" className="action-error">{error}</p>}
@@ -172,15 +175,23 @@ export function LogPanel({ logs, onClear, canRetry }: {
       {entries.length ? (
         <ul className="log-list">
           {entries.map((entry, index) => {
+            if (entry.batch && renderedBatches.has(entry.batch)) return null
+            const date = new Date(entry.time)
+            const day = date.toDateString()
+            const dayLabel = day === previousDay ? undefined : day === today.toDateString() ? '今天'
+              : day === yesterday.toDateString() ? '昨天' : isNaN(date.valueOf()) ? '其他' : date.toLocaleDateString('zh-CN')
+            previousDay = day
+            const heading = dayLabel && <li className="log-day"><h3>{dayLabel}</h3></li>
             if (entry.batch) {
-              if (renderedBatches.has(entry.batch)) return null
               renderedBatches.add(entry.batch)
               const deliveries = Array.from(destinations.get(entry.batch)?.values() ?? [])
               const sent = deliveries.filter(delivery => delivery.type === 'send').length
               const failed = deliveries.length - sent
               const label = entry.batch.startsWith('push-') ? '自动推送' : '单次发送'
               return (
-                <li className="log-entry" key={entry.batch}>
+                <Fragment key={entry.batch}>
+                {heading}
+                <li className="log-entry">
                   <span className="log-icon" data-kind={failed ? 'error' : 'send'} aria-hidden="true"><ArrowUpOutlined /></span>
                   <details className="log-entry-body log-batch">
                     <summary>
@@ -203,12 +214,15 @@ export function LogPanel({ logs, onClear, canRetry }: {
                     </ul>
                   </details>
                 </li>
+                </Fragment>
               )
             }
             const Direction = directionIcons[entry.type] ?? SwapOutlined
             const copyId = entry.copy_id
             return (
-              <li className="log-entry" key={entry.time + entry.type + ':' + (entries.length - index)}>
+              <Fragment key={entry.time + entry.type + ':' + (entries.length - index)}>
+              {heading}
+              <li className="log-entry">
                 <span className="log-icon" data-kind={entry.type} aria-hidden="true"><Direction /></span>
                 <div className="log-entry-body">
                   <div className="log-entry-heading">
@@ -222,7 +236,7 @@ export function LogPanel({ logs, onClear, canRetry }: {
                     <time dateTime={entry.time}>{formatLogTime(entry.time)}</time>
                   </div>
                   <div className="log-payload">
-                    <p>{entry.content}</p>
+                    <p>{entry.dataType === 'file' && <FileGlyph name={entry.content || ''} />} {entry.content}</p>
                     {entry.size > 0 && <span className="log-size">{formatSize(entry.size)}</span>}
                   </div>
                   {copyId !== undefined && copyId >= oldestCopyId && (
@@ -243,19 +257,17 @@ export function LogPanel({ logs, onClear, canRetry }: {
                   )}
                 </div>
               </li>
+              </Fragment>
             )
           })}
         </ul>
       ) : (
         <div className="log-empty">
-          <span className="log-icon" aria-hidden="true"><SwapOutlined /></span>
+          <GlassFolder />
           <p>{showDiagnostics ? '暂无记录' : '暂无传输记录'}</p>
           <p className="hint">连接后，复制文本、图片或文件即可同步。</p>
         </div>
       )}
-      <div className="log-footer">
-        <Button size="small" disabled={!logs.length} onClick={() => void clear()}>清空本次记录</Button>
-      </div>
     </section>
   )
 }

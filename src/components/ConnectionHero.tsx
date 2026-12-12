@@ -27,9 +27,15 @@ export function ConnectionHero({ status, transferPulse }: { status: ConnectionPr
       </div>
       <div className="hero-copy">
         <h2>设备连接</h2>
-        {status.phase === 'idle'
-          ? <p>在同一局域网内同步文本、图片和文件。</p>
-          : <p className="hero-state"><span aria-hidden="true" />{status.label}</p>}
+        <p>{{
+          idle: '在同一局域网内同步文本、图片和文件。',
+          connected: '剪贴板同步已就绪',
+          waiting: '设备就绪后即可同步剪贴板',
+          connecting: '正在与对方建立连接',
+          reconnecting: '请检查网络和对方的接收状态',
+          paused: '恢复推送后将继续同步',
+          error: '请在传输记录中查看诊断信息',
+        }[status.phase]}</p>
       </div>
     </div>
   )

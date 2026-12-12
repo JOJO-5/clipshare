@@ -60,6 +60,8 @@ pub struct AppConfig {
     pub(crate) quick_receive_directory: Option<PathBuf>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) quick_favorites: Vec<SavedTarget>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) quick_auto_senders: Vec<QuickAutoSender>,
     #[serde(default = "default_true")]
     pub(crate) inbox_auto_copy: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,6 +102,12 @@ pub(crate) struct SavedTarget {
 pub(crate) struct PairingKey {
     pub id: [u8; 16],
     pub secret: [u8; 32],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct QuickAutoSender {
+    pub(crate) key_id: [u8; 16],
+    pub(crate) name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -206,6 +214,7 @@ impl Default for AppConfig {
             quick_receiving: false,
             quick_receive_directory: None,
             quick_favorites: Vec::new(),
+            quick_auto_senders: Vec::new(),
             inbox_auto_copy: true,
             inbox_shortcut: None,
             inbox_pins: Vec::new(),
@@ -233,6 +242,7 @@ impl AppConfig {
         self.discovery_id = None;
         self.paired_receivers.clear();
         self.pairing_keys.clear();
+        self.quick_auto_senders.clear();
         self.inbox_pins.clear();
         self
     }

@@ -76,6 +76,7 @@ pub fn run() {
             quick_transfer::mark_quick_receipt_seen,
             quick_transfer::set_quick_receiving,
             quick_transfer::decide_quick_transfer,
+            quick_transfer::trust_quick_sender,
             quick_transfer::send_quick_files,
             #[cfg(windows)]
             quick_transfer::send_explorer_quick_file,
@@ -87,6 +88,7 @@ pub fn run() {
             quick_transfer::preferences::get_quick_preferences,
             quick_transfer::preferences::set_quick_receive_directory,
             quick_transfer::preferences::set_quick_favorite,
+            quick_transfer::preferences::remove_quick_auto_sender,
             quick_transfer::cancel_quick_send,
             quick_transfer::open_quick_folder,
             quick_transfer::reveal_quick_file,

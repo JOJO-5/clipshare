@@ -21,6 +21,8 @@ type IncomingTransfer = {
   failed_files: number
   can_reveal: boolean
   unread: boolean
+  verified_sender?: number[]
+  auto_received: boolean
 }
 
 type Snapshot = {
@@ -35,6 +37,7 @@ export type QuickPreferences = {
   directory: string
   custom_directory: boolean
   favorites: (SendTarget & { name: string })[]
+  auto_senders: { key_id: number[]; name: string }[]
   menu_error: string | null
 }
 

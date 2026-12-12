@@ -3,7 +3,7 @@ import type { CSSProperties } from 'react'
 import type { NearbyDevice } from '../nearby'
 
 const radarPoints = [
-  [80, 24], [17, 37], [80, 69], [19, 76], [43, 10], [50, 91],
+  [94, 19], [6, 19], [94, 68], [6, 68], [50, 4], [50, 86],
 ] as const
 
 export const VISIBLE_RADAR_DEVICES = radarPoints.length
@@ -16,15 +16,16 @@ type BubbleAction = {
   onActivate: (button: HTMLButtonElement) => void
 }
 
-export type RadarTransferPhase = 'waiting' | 'transferring' | 'saving' | 'complete'
+export type RadarTransferPhase = 'waiting' | 'transferring' | 'saving' | 'complete' | 'interrupted'
 
-export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, getAction, transferPhase, keepSelectedVisible }: {
+export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, getAction, transferPhase, percent, keepSelectedVisible }: {
   scanning: boolean
   error: string
   devices: NearbyDevice[]
   empty: string
   actionHint: string
   getAction: (device: NearbyDevice) => BubbleAction
+  percent?: number
   transferPhase?: RadarTransferPhase
   keepSelectedVisible?: boolean
 }) {
@@ -57,12 +58,16 @@ export function NearbyScanStatus({ scanning, error, devices, empty, actionHint, 
               const name = device.name.trim() || 'ClipShare'
               return (
                 <button key={device.ip} type="button" className="nearby-radar-point"
-                  aria-label={action.label} aria-pressed={action.selected} title={action.label}
+                  aria-label={action.label} aria-pressed={action.selected} title={action.label + ' · ' + device.ip}
                   data-transfer={action.selected ? transferPhase : undefined}
                   disabled={action.disabled}
                   style={{ left: `${radarPoints[index][0]}%`, top: `${radarPoints[index][1]}%` }}
                   onClick={event => action.onActivate(event.currentTarget)}>
-                  <span className="nearby-radar-monitor" aria-hidden="true" />
+                  {action.selected && transferPhase === 'transferring' && percent !== undefined &&
+                    <svg className="radar-progress" viewBox="0 0 44 44" aria-hidden="true">
+                      <circle cx="22" cy="22" r="20" pathLength="100" strokeDasharray={percent + ' 100'} />
+                    </svg>}
+                  <span className="nearby-radar-monitor"  aria-hidden="true" />
                   <span className="nearby-radar-name">{name}</span>
                   {action.paired && <span className="nearby-radar-paired" aria-hidden="true"><CheckOutlined /></span>}
                   {action.selected && <span className="nearby-radar-selected" aria-hidden="true"><CheckOutlined /></span>}

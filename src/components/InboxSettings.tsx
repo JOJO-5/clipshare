@@ -1,3 +1,4 @@
+import { InboxOutlined } from '@ant-design/icons'
 import { useEffect, useState, type KeyboardEvent } from 'react'
 import { Button, Input } from 'antd'
 import { invoke } from '@tauri-apps/api/core'
@@ -85,7 +86,7 @@ export function InboxSettings() {
   return (
     <section className="inbox-settings" aria-labelledby="inbox-settings">
       <div>
-        <h2 id="inbox-settings">剪贴板收件箱</h2>
+        <h2 id="inbox-settings"><InboxOutlined /> 剪贴板收件箱</h2>
         <p className="hint" role="status">
           {shortcut
             ? <>全局快捷键 <kbd>{shortcut.shortcut}</kbd>{!shortcut.active && ' · 未启用'}</>

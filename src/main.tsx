@@ -6,6 +6,7 @@ import App from './App'
 import { ClipboardInbox } from './components/ClipboardInbox'
 import { QuickTransferPopup } from './components/QuickTransferPopup'
 import './index.css'
+import './workspace.css'
 
 const colorModeKey = 'clipshare.color-mode'
 const view = new URLSearchParams(window.location.search)
@@ -51,13 +52,13 @@ function Root() {
     <ConfigProvider locale={zhCN} button={{ autoInsertSpace: false }} theme={{
       algorithm: light ? theme.defaultAlgorithm : theme.darkAlgorithm,
       token: {
-        colorPrimary: light ? '#5141bd' : '#6c56cb',
-        colorText: light ? '#142c40' : '#e4edf7',
+        colorPrimary: light ? '#5141bd' : '#7052cd',
+        colorText: light ? '#21243c' : '#e4edf7',
         colorTextPlaceholder: light ? '#557086' : '#8a9eb4',
-        colorBgContainer: light ? '#fff' : '#111d2c',
+        colorBgContainer: light ? '#fff' : '#151927',
         colorBgElevated: light ? '#fff' : '#17263a',
-        colorBgBase: light ? '#f2f7fa' : '#090e18',
-        colorBorder: light ? '#bccfdd' : '#314358',
+        colorBgBase: light ? '#f2f7fa' : '#0b0d16',
+        colorBorder: light ? '#cbd1e6' : '#3b425c',
         borderRadius: 8,
         fontFamily: '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif',
         motionDurationFast: '120ms',

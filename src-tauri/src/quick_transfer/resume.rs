@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use tempfile::{NamedTempFile, TempDir};
 
 use super::{
+    auth::Auth,
     batch::{Kind, Manifest, Source},
     copy_exact_bytes, persist_unique, send_payload_from, Offer as LegacyOffer, TransferSummary,
     ACCEPTED, COMPLETE, IO_TIMEOUT, TRANSFER_BUFFER_SIZE,
@@ -203,11 +204,23 @@ impl Job {
             .sum()
     }
 
+    #[cfg(test)]
     pub(super) fn send(
         &mut self,
         stream: &mut TcpStream,
         only: Option<usize>,
         cancelled: &AtomicBool,
+        report: impl FnMut(u64, &FileProgress),
+    ) -> io::Result<bool> {
+        self.send_verified(stream, only, cancelled, None, report)
+    }
+
+    pub(super) fn send_verified(
+        &mut self,
+        stream: &mut TcpStream,
+        only: Option<usize>,
+        cancelled: &AtomicBool,
+        auth: Option<&Auth>,
         mut report: impl FnMut(u64, &FileProgress),
     ) -> io::Result<bool> {
         let mut offer = self.offer.clone();
@@ -221,7 +234,7 @@ impl Job {
                 .map_or(0, |item| item.total);
             let base = completed - previous;
             let mut file = FileProgress::new(index, name, size);
-            let attempt = self.send_file(stream, &mut file, cancelled, |file| {
+            let attempt = self.send_file(stream, &mut file, cancelled, auth, |file| {
                 report(base + file.done, file)
             });
             if let Err(error) = &attempt {
@@ -247,6 +260,7 @@ impl Job {
         stream: &mut TcpStream,
         status: &mut FileProgress,
         cancelled: &AtomicBool,
+        auth: Option<&Auth>,
         mut report: impl FnMut(&FileProgress),
     ) -> io::Result<()> {
         match read_status(stream)? {
@@ -300,6 +314,10 @@ impl Job {
                 Ok(())
             },
         )?;
+        let tag = auth.map(|auth| {
+            hash_prefix(&mut file, status.total, stream, Some(cancelled))
+                .map(|hash| auth.file_tag(status.index, hash))
+        }).transpose()?;
         let unchanged = file.metadata().is_ok_and(|metadata| {
             metadata.len() == status.total && metadata.modified().ok() == modified
         });
@@ -308,6 +326,9 @@ impl Job {
         } else {
             SOURCE_CHANGED
         }])?;
+        if let Some(tag) = tag.filter(|_| unchanged) {
+            stream.write_all(&tag)?;
+        }
         match read_status(stream)? {
             FILE_SAVED if unchanged => status.complete(),
             FILE_FAILED if !unchanged => {
@@ -330,6 +351,7 @@ pub(super) struct Session {
     batch_directory: Option<TempDir>,
     finished: Instant,
     pub(super) logged: bool,
+    pub(super) auth_id: Option<[u8; 16]>,
 }
 
 impl Session {
@@ -361,6 +383,7 @@ impl Session {
             batch_directory,
             finished: Instant::now(),
             logged: false,
+            auth_id: None,
         })
     }
 
@@ -388,10 +411,21 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
     pub(super) fn receive(
         &mut self,
         stream: &mut TcpStream,
         offer: &Offer,
+        report: impl FnMut(u64, usize, usize, &FileProgress),
+    ) -> io::Result<()> {
+        self.receive_verified(stream, offer, None, report)
+    }
+
+    pub(super) fn receive_verified(
+        &mut self,
+        stream: &mut TcpStream,
+        offer: &Offer,
+        auth: Option<&Auth>,
         mut report: impl FnMut(u64, usize, usize, &FileProgress),
     ) -> io::Result<()> {
         stream.write_all(&[ACCEPTED])?;
@@ -413,7 +447,7 @@ impl Session {
                 failed -= 1;
             }
             let mut file = FileProgress::new(index, name, size);
-            let result = self.receive_file(stream, &mut file, |file| {
+            let result = self.receive_file(stream, &mut file, auth, |file| {
                 report(completed + file.done, saved, failed, file)
             });
             if let Err(error) = &result {
@@ -448,6 +482,7 @@ impl Session {
         &mut self,
         stream: &mut TcpStream,
         status: &mut FileProgress,
+        auth: Option<&Auth>,
         mut report: impl FnMut(&FileProgress),
     ) -> io::Result<()> {
         let part = match self.partials.entry(status.index) {
@@ -506,6 +541,18 @@ impl Session {
             _ => return Err(invalid("收到无效的文件结束指令。")),
         }
         file.flush()?;
+        if let Some(auth) = auth {
+            let mut tag = [0; super::auth::TAG_SIZE];
+            stream.read_exact(&mut tag)?;
+            let hash = hash_prefix(file, status.total, stream, None)?;
+            if auth.verify_file(status.index, hash, &tag).is_err() {
+                self.partials.remove(&status.index);
+                status.done = 0;
+                status.fail("文件验证失败，未保存该文件。");
+                stream.write_all(&[FILE_FAILED])?;
+                return Ok(());
+            }
+        }
         let part = self.partials.remove(&status.index).expect("file is staged");
         let saved = if self.offer.single {
             persist_unique(part, &self.directory, &status.name)
@@ -543,10 +590,11 @@ impl Sessions {
             .retain(|(_, session)| session.finished.elapsed() < RETENTION);
     }
 
-    pub(super) fn take(&mut self, peer: &str, offer: &Offer) -> Option<Session> {
+    pub(super) fn take(&mut self, peer: &str, offer: &Offer, auth_id: Option<[u8; 16]>) -> Option<Session> {
         self.prune();
         let index = self.0.iter().position(|(host, session)| {
             host == peer
+                && session.auth_id == auth_id
                 && session.offer.id == offer.id
                 && session.offer.single == offer.single
                 && session.offer.manifest == offer.manifest
